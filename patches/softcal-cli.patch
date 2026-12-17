@@ -12,11 +12,13 @@ index d9adf38..9204cd0 100644
      <Project Path="src/SoftCal.Instruments.Phone/SoftCal.Instruments.Phone.csproj" />
 diff --git a/src/SoftCal.Cli/Program.cs b/src/SoftCal.Cli/Program.cs
 new file mode 100644
-index 0000000..efaaade
+index 0000000..8f2c1b9
 --- /dev/null
 +++ b/src/SoftCal.Cli/Program.cs
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,556 @@
 +using System.Globalization;
++using System.Net.Http;
++using System.Text.Json;
 +using SoftCal.Core.Advisor;
 +using SoftCal.Core.Color;
 +
@@ -46,14 +48,15 @@ index 0000000..efaaade
 +                "error" => WhiteError(args[1..]),
 +                "white-diff" => WhiteDiff(args[1..]),
 +                "next-gains" => NextGains(args[1..]),
++                "match-white" => MatchWhiteAsync(args[1..]).GetAwaiter().GetResult(),
 +                "-h" or "--help" or "help" => Help(),
 +                _ => Unknown(args[0]),
 +            };
 +        }
-+        catch (Exception ex) when (ex is ArgumentException or FormatException or IndexOutOfRangeException or InvalidOperationException)
++        catch (Exception ex) when (ex is ArgumentException or FormatException or IndexOutOfRangeException or InvalidOperationException or HttpRequestException or TaskCanceledException or JsonException)
 +        {
 +            Console.Error.WriteLine($"softcal-cli: {ex.Message}");
-+            return 2;
++            return ex is HttpRequestException or TaskCanceledException ? 1 : 2;
 +        }
 +    }
 +
@@ -81,6 +84,9 @@ index 0000000..efaaade
 +              softcal-cli error <x> <y> [--target-x <x>] [--target-y <y>]
 +              softcal-cli white-diff <measured r g b> <reference r g b> [--slope <s>]
 +              softcal-cli next-gains --current <r> <g> <b> --diff <red> <blue> [--cap <n>] [--gamma <g>]
++              softcal-cli match-white --host <phone-ip> [--port <n>] [--current <r> <g> <b>]
++                          [--cap <n>] [--gamma <g>] [--kelvin <K>] [--exposure <sec>]
++                          [--frames <n>] [--timeout <sec>] [--once] [--no-prompt]
 +            """);
 +    }
 +
@@ -238,7 +244,333 @@ index 0000000..efaaade
 +        return 0;
 +    }
 +
++    private static async Task<int> MatchWhiteAsync(string[] args)
++    {
++        string? host = null;
++        var port = 8766;
++        var current = new RgbGains(100, 100, 100);
++        var cap = 100;
++        var gamma = 2.2;
++        var kelvin = 6500;
++        double? exposure = null;
++        var frames = 8;
++        var timeout = 15;
++        var once = false;
++        var noPrompt = false;
++
++        for (var i = 0; i < args.Length; i++)
++        {
++            switch (args[i])
++            {
++                case "--host":
++                    host = args[++i];
++                    break;
++                case "--port":
++                    port = (int)Parse(args[++i]);
++                    break;
++                case "--current":
++                    if (i + 3 >= args.Length)
++                    {
++                        throw new ArgumentException("--current expects r g b");
++                    }
++
++                    current = new RgbGains((int)Parse(args[i + 1]), (int)Parse(args[i + 2]), (int)Parse(args[i + 3]));
++                    i += 3;
++                    break;
++                case "--cap":
++                    cap = (int)Parse(args[++i]);
++                    break;
++                case "--gamma":
++                    gamma = Parse(args[++i]);
++                    break;
++                case "--kelvin":
++                    kelvin = (int)Parse(args[++i]);
++                    break;
++                case "--exposure":
++                    exposure = Parse(args[++i]);
++                    break;
++                case "--frames":
++                    frames = (int)Parse(args[++i]);
++                    break;
++                case "--timeout":
++                    timeout = (int)Parse(args[++i]);
++                    break;
++                case "--once":
++                    once = true;
++                    break;
++                case "--no-prompt":
++                    noPrompt = true;
++                    break;
++                default:
++                    throw new ArgumentException($"unknown argument: {args[i]}");
++            }
++        }
++
++        if (string.IsNullOrWhiteSpace(host))
++        {
++            throw new ArgumentException("match-white expects --host <phone-ip>");
++        }
++
++        if (port is < 1 or > 65535)
++        {
++            throw new ArgumentException("--port must be in 1..65535");
++        }
++
++        if (current.Red < 1 || current.Green < 1 || current.Blue < 1)
++        {
++            throw new ArgumentException("--current gains must be >= 1");
++        }
++
++        if (cap < 1)
++        {
++            throw new ArgumentException("--cap must be >= 1");
++        }
++
++        if (kelvin <= 0)
++        {
++            throw new ArgumentException("--kelvin must be greater than 0");
++        }
++
++        if (frames is < 1 or > 30)
++        {
++            throw new ArgumentException("--frames must be in 1..30");
++        }
++
++        if (timeout <= 0)
++        {
++            throw new ArgumentException("--timeout must be greater than 0");
++        }
++
++        cap = Math.Max(cap, current.Max);
++        var hostPart = host.Contains(':', StringComparison.Ordinal) && !host.StartsWith('[') ? $"[{host}]" : host;
++        var baseUri = new Uri(string.Create(CultureInfo.InvariantCulture, $"http://{hostPart}:{port}/"));
++        using var http = new HttpClient { BaseAddress = baseUri, Timeout = TimeSpan.FromSeconds(timeout) };
++
++        using (var infoDoc = await GetJsonAsync(http, "tae/info"))
++        {
++            var kind = infoDoc.RootElement.TryGetProperty("kind", out var k) ? k.GetString() : null;
++            if (!string.Equals(kind, "android", StringComparison.Ordinal))
++            {
++                throw new InvalidOperationException($"probe at {host}:{port} is not an Android SoftCal Camera probe (kind={kind ?? "unknown"})");
++            }
++        }
++
++        if (!noPrompt && !WaitForEnter("Place the phone camera on the REFERENCE screen (showing white) and press Enter (or 'q' to quit): "))
++        {
++            return 0;
++        }
++
++        var lockQuery = exposure is > 0
++            ? string.Create(CultureInfo.InvariantCulture, $"tae/lock?kelvin={kelvin}&exposure={exposure.Value:0.000000}")
++            : string.Create(CultureInfo.InvariantCulture, $"tae/lock?kelvin={kelvin}");
++        using (var lockDoc = await GetJsonAsync(http, lockQuery))
++        {
++            var raw = ReadBool(lockDoc.RootElement, "raw");
++            var exp = ReadDouble(lockDoc.RootElement, "exposure", 0);
++            var slp = ReadDouble(lockDoc.RootElement, "slope", WhiteSample.TypicalSlope);
++            Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
++                $"camera locked (raw={(raw ? "yes" : "no")}, exposure={exp:0.000000}s, slope={slp:0.000})"));
++        }
++
++        try
++        {
++            var refReading = await MeasurePhoneAsync(http, frames, autoLock: false);
++            if (!refReading.Locked)
++            {
++                throw new InvalidOperationException("camera did not remain locked during reference measurement");
++            }
++
++            if (refReading.Clipped > 0.001)
++            {
++                Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
++                    $"warning: reference reading clipped ({refReading.Clipped * 100:0.0}%); re-run with a shorter --exposure"));
++            }
++
++            Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
++                $"reference R={refReading.Sample.Encoded.X:0.000} G={refReading.Sample.Encoded.Y:0.000} B={refReading.Sample.Encoded.Z:0.000} slope={refReading.Slope:0.000}"));
++
++            if (!noPrompt && !WaitForEnter("Move the phone camera to the TARGET screen (showing white) and press Enter (or 'q' to quit): "))
++            {
++                return 0;
++            }
++
++            var jacobian = WhiteJacobian.Initial(gamma);
++            RgbGains? previousGains = null;
++            WhiteDifference? previousDiff = null;
++
++            while (true)
++            {
++                var targetReading = await MeasurePhoneAsync(http, frames, autoLock: false);
++                if (!targetReading.Locked)
++                {
++                    throw new InvalidOperationException("camera lock was lost while moving to the target screen; please re-run match-white");
++                }
++
++                if (targetReading.Clipped > 0.001)
++                {
++                    Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
++                        $"warning: target reading clipped ({targetReading.Clipped * 100:0.0}%); re-run with a shorter --exposure"));
++                }
++
++                var diff = WhiteMath.Difference(targetReading.Sample, refReading.Sample);
++                if (previousGains is { } pg && previousDiff is { } pd)
++                {
++                    var (prevR, prevB) = WhiteMath.Ratios(pg);
++                    var (curR, curB) = WhiteMath.Ratios(current);
++                    jacobian = jacobian.Update(
++                        curR - prevR,
++                        curB - prevB,
++                        Math.Log(diff.Red) - Math.Log(pd.Red),
++                        Math.Log(diff.Blue) - Math.Log(pd.Blue));
++                }
++
++                var next = WhiteMath.NextGains(current, diff, jacobian, cap);
++                Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
++                    $"target    R={targetReading.Sample.Encoded.X:0.000} G={targetReading.Sample.Encoded.Y:0.000} B={targetReading.Sample.Encoded.Z:0.000} " +
++                    $"red={diff.Red:0.0000} blue={diff.Blue:0.0000} size={diff.Size:0.0000} tint={diff.Tint ?? "none"} ({diff.Brief()})"));
++                Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
++                    $"gains     current={current} recommended={next}"));
++
++                if (once || noPrompt)
++                {
++                    break;
++                }
++
++                if (next == current)
++                {
++                    Console.WriteLine("matched   target white is within one gain step of the reference");
++                    break;
++                }
++
++                previousGains = current;
++                previousDiff = diff;
++
++                var quit = false;
++                while (true)
++                {
++                    Console.Error.Write(string.Create(CultureInfo.InvariantCulture,
++                        $"Set target monitor RGB gains to {next}, then press Enter to re-measure (or type \"r g b\", or \"q\" to finish): "));
++                    var line = Console.ReadLine();
++                    if (line is null)
++                    {
++                        quit = true;
++                        break;
++                    }
++
++                    var trimmed = line.Trim();
++                    if (trimmed.Equals("q", StringComparison.OrdinalIgnoreCase) || trimmed.Equals("quit", StringComparison.OrdinalIgnoreCase))
++                    {
++                        quit = true;
++                        break;
++                    }
++
++                    if (trimmed.Length == 0)
++                    {
++                        current = next;
++                        break;
++                    }
++
++                    var parts = trimmed.Split([' ', ',', '/'], StringSplitOptions.RemoveEmptyEntries);
++                    if (parts.Length != 3
++                        || !int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var rGain)
++                        || !int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var gGain)
++                        || !int.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out var bGain)
++                        || rGain < 1 || gGain < 1 || bGain < 1)
++                    {
++                        Console.Error.WriteLine("expected three positive integers (r g b), empty line to accept recommended gains, or 'q'");
++                        continue;
++                    }
++
++                    current = new RgbGains(rGain, gGain, bGain);
++                    cap = Math.Max(cap, current.Max);
++                    break;
++                }
++
++                if (quit)
++                {
++                    break;
++                }
++            }
++
++            return 0;
++        }
++        finally
++        {
++            try
++            {
++                using var _ = await GetJsonAsync(http, "tae/unlock");
++                Console.Error.WriteLine("camera unlocked");
++            }
++            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or InvalidOperationException or JsonException)
++            {
++                Console.Error.WriteLine($"warning: failed to unlock camera: {ex.Message}");
++            }
++        }
++    }
++
++    private static bool WaitForEnter(string prompt)
++    {
++        Console.Error.Write(prompt);
++        var line = Console.ReadLine();
++        if (line is null)
++        {
++            return false;
++        }
++
++        var trimmed = line.Trim();
++        return !trimmed.Equals("q", StringComparison.OrdinalIgnoreCase) && !trimmed.Equals("quit", StringComparison.OrdinalIgnoreCase);
++    }
++
++    private static async Task<PhoneReading> MeasurePhoneAsync(HttpClient http, int frames, bool autoLock)
++    {
++        var path = string.Create(CultureInfo.InvariantCulture,
++            $"tae/measure?r=255&g=255&b=255&frames={Math.Clamp(frames, 1, 30)}&autolock={(autoLock ? 1 : 0)}");
++        using var doc = await GetJsonAsync(http, path);
++        var root = doc.RootElement;
++        if (!root.TryGetProperty("R", out var rEl) || !root.TryGetProperty("G", out var gEl) || !root.TryGetProperty("B", out var bEl))
++        {
++            throw new InvalidOperationException("phone probe did not return camera R/G/B values; update SoftCalCamera.apk");
++        }
++
++        var slope = ReadDouble(root, "slope", WhiteSample.TypicalSlope);
++        var slopeR = ReadDouble(root, "slopeR", slope);
++        var slopeG = ReadDouble(root, "slopeG", slope);
++        var slopeB = ReadDouble(root, "slopeB", slope);
++        var exposure = ReadDouble(root, "exposure", 0.016);
++        var clipped = ReadDouble(root, "clipped", 0.0);
++        var locked = ReadBool(root, "locked");
++        var sample = new WhiteSample(
++            new Vec3(rEl.GetDouble(), gEl.GetDouble(), bEl.GetDouble()),
++            new Vec3(slopeR, slopeG, slopeB),
++            exposure > 0 ? exposure : 0.016);
++        return new PhoneReading(sample, slope, clipped, locked);
++    }
++
++    private static async Task<JsonDocument> GetJsonAsync(HttpClient http, string path)
++    {
++        using var response = await http.GetAsync(path);
++        response.EnsureSuccessStatusCode();
++        var text = await response.Content.ReadAsStringAsync();
++        var doc = JsonDocument.Parse(text);
++        if (doc.RootElement.TryGetProperty("error", out var error))
++        {
++            var message = error.GetString() ?? "unknown phone error";
++            doc.Dispose();
++            throw new InvalidOperationException($"phone error: {message}");
++        }
++
++        return doc;
++    }
++
++    private static double ReadDouble(JsonElement root, string name, double fallback) =>
++        root.TryGetProperty(name, out var prop) && prop.ValueKind == JsonValueKind.Number ? prop.GetDouble() : fallback;
++
++    private static bool ReadBool(JsonElement root, string name) =>
++        root.TryGetProperty(name, out var prop) && prop.ValueKind == JsonValueKind.True;
++
 +    private static double Parse(string text) => double.Parse(text, CultureInfo.InvariantCulture);
++
++    private sealed record PhoneReading(WhiteSample Sample, double Slope, double Clipped, bool Locked);
 +}
 diff --git a/src/SoftCal.Cli/SoftCal.Cli.csproj b/src/SoftCal.Cli/SoftCal.Cli.csproj
 new file mode 100644

@@ -29,10 +29,10 @@ index 4b31243..a1f5a11 100644
              _advertiser.Register(PhoneName(), server.Port);
 diff --git a/src/SoftCal.Phone/TaeMeasure.cs b/src/SoftCal.Phone/TaeMeasure.cs
 new file mode 100644
-index 0000000..096ac63
+index 0000000..4e8d21a
 --- /dev/null
 +++ b/src/SoftCal.Phone/TaeMeasure.cs
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,448 @@
 +using System.Globalization;
 +using System.Net;
 +using System.Net.Sockets;
@@ -43,19 +43,53 @@ index 0000000..096ac63
 +namespace SoftCal.Phone;
 +
 +/// <summary>
-+/// Small HTTP probe for the ArgyllCMS tools tae-android / tae-iphone.
-+/// It serves GET /tae/info and GET /tae/measure?r=..&amp;g=..&amp;b=.. using the phone camera only.
-+/// Camera values are uncalibrated; use them for relative white/grey matching, not for absolute colorimetry.
++/// Small HTTP probe for the ArgyllCMS tool tae-android and softcal-cli.
++/// Serves on port 8766 using the phone camera only:
++///   GET /tae/info
++///   GET /tae/lock[?kelvin=6500&amp;exposure=&lt;sec&gt;&amp;focus=&lt;diopters&gt;]
++///   GET /tae/measure[?r=..&amp;g=..&amp;b=..&amp;frames=8&amp;autolock=1]
++///   GET /tae/unlock
++/// Locking fixes exposure, white balance, focus, ISO and post-processing via PhoneCamera.PrepareAsync
++/// so a reference screen and a target screen are measured under identical camera settings.
 +/// </summary>
 +internal sealed class TaeMeasureServer : IDisposable
 +{
 +    private const int Port = 8766;
++    private const int DefaultWhiteBalanceKelvin = 6500;
++    private const int DefaultMeasureFrames = 8;
++    private const int WarmupFrames = 2;
++    private const double TargetPeak = 160.0;
++    private const double MinGoodPeak = 60.0;
++    private const double MaxGoodPeak = 220.0;
++    private const double ClipThreshold = 0.001;
++    private const double TypicalYuvSlope = 0.45;
 +
 +    private readonly PhoneCamera _camera;
 +    private readonly TcpListener _listener = new(IPAddress.Any, Port);
 +    private readonly CancellationTokenSource _stopping = new();
++    private readonly SemaphoreSlim _gate = new(1, 1);
 +
-+    public TaeMeasureServer(PhoneCamera camera) => _camera = camera;
++    private volatile bool _locked;
++    private int _minEpoch;
++    private double _exposureSeconds;
++    private double _slopeR = TypicalYuvSlope;
++    private double _slopeG = TypicalYuvSlope;
++    private double _slopeB = TypicalYuvSlope;
++
++    public TaeMeasureServer(PhoneCamera camera)
++    {
++        _camera = camera;
++        _camera.ModeChanged += OnModeChanged;
++    }
++
++    private void OnModeChanged(object? sender, bool manual)
++    {
++        _locked = manual;
++        if (!manual)
++        {
++            _minEpoch = 0;
++        }
++    }
 +
 +    public async Task RunAsync(CancellationToken cancellationToken)
 +    {
@@ -91,33 +125,23 @@ index 0000000..096ac63
 +                }
 +
 +                var parts = request.Split(' ');
-+                var path = parts.Length >= 2 ? parts[1] : "/";
++                var rawPath = parts.Length >= 2 ? parts[1] : "/";
++                var (route, query) = SplitPath(rawPath);
 +                string body;
-+                if (path.StartsWith("/tae/info", StringComparison.Ordinal))
++                try
 +                {
-+                    body = JsonSerializer.Serialize(new
++                    body = route switch
 +                    {
-+                        kind = "android",
-+                        sensors = new[] { "camera" },
-+                        model = Android.OS.Build.Manufacturer + " " + Android.OS.Build.Model,
-+                    });
++                        "/tae/info" => InfoJson(),
++                        "/tae/lock" => await HandleLockAsync(query, cancellationToken),
++                        "/tae/measure" => await HandleMeasureAsync(query, cancellationToken),
++                        "/tae/unlock" => await HandleUnlockAsync(cancellationToken),
++                        _ => "{\"error\":\"unknown path\"}",
++                    };
 +                }
-+                else if (path.StartsWith("/tae/measure", StringComparison.Ordinal))
++                catch (Exception exception) when (exception is not OperationCanceledException)
 +                {
-+                    try
-+                    {
-+                        var (x, y, z) = await MeasureAsync(cancellationToken);
-+                        body = string.Create(CultureInfo.InvariantCulture,
-+                            $"{{\"X\":{x:0.000000},\"Y\":{y:0.000000},\"Z\":{z:0.000000}}}");
-+                    }
-+                    catch (Exception exception)
-+                    {
-+                        body = JsonSerializer.Serialize(new { error = exception.Message });
-+                    }
-+                }
-+                else
-+                {
-+                    body = "{\"error\":\"unknown path\"}";
++                    body = $"{{\"error\":\"{EscapeJson(exception.Message)}\"}}";
 +                }
 +
 +                var bytes = Encoding.UTF8.GetBytes(body);
@@ -127,40 +151,333 @@ index 0000000..096ac63
 +                await stream.WriteAsync(header, cancellationToken);
 +                await stream.WriteAsync(bytes, cancellationToken);
 +            }
-+            catch (Exception exception) when (exception is IOException or OperationCanceledException or SocketException)
++            catch (Exception exception) when (exception is IOException or OperationCanceledException or SocketException or ObjectDisposedException)
 +            {
 +            }
 +        }
 +    }
 +
-+    private async Task<(double X, double Y, double Z)> MeasureAsync(CancellationToken cancellationToken)
++    private string InfoJson()
 +    {
++        var model = EscapeJson(((Android.OS.Build.Manufacturer ?? string.Empty) + " " + (Android.OS.Build.Model ?? string.Empty)).Trim());
++        var locked = _locked && _camera.IsOpen;
++        var slope = AverageSlope();
++        return string.Create(
++            CultureInfo.InvariantCulture,
++            $"{{\"kind\":\"android\",\"sensors\":[\"camera\"],\"model\":\"{model}\"," +
++            $"\"locked\":{BoolJson(locked)},\"raw\":{BoolJson(_camera.MeasuresRaw)}," +
++            $"\"manualSensor\":{BoolJson(_camera.ManualSensor)}," +
++            $"\"exposure\":{_exposureSeconds:0.000000},\"slope\":{slope:0.000000}," +
++            $"\"endpoints\":[\"/tae/info\",\"/tae/lock\",\"/tae/measure\",\"/tae/unlock\"]}}");
++    }
++
++    private async Task<string> HandleLockAsync(Dictionary<string, string> query, CancellationToken cancellationToken)
++    {
++        var kelvin = Math.Clamp(TryParseInt(query, "kelvin") ?? DefaultWhiteBalanceKelvin, 1000, 20000);
++        var exposure = TryParseDouble(query, "exposure");
++        var focus = TryParseDouble(query, "focus");
++
++        await _gate.WaitAsync(cancellationToken);
++        try
++        {
++            var sample = await LockUnderGateAsync(kelvin, exposure, focus, cancellationToken);
++            var slope = AverageSlope();
++            return string.Create(
++                CultureInfo.InvariantCulture,
++                $"{{\"locked\":true,\"raw\":{BoolJson(_camera.MeasuresRaw)}," +
++                $"\"exposure\":{_exposureSeconds:0.000000}," +
++                $"\"slope\":{slope:0.000000},\"slopeR\":{_slopeR:0.000000},\"slopeG\":{_slopeG:0.000000},\"slopeB\":{_slopeB:0.000000}," +
++                $"\"R\":{sample.R:0.000000},\"G\":{sample.G:0.000000},\"B\":{sample.B:0.000000}," +
++                $"\"clipped\":{sample.Clipped:0.000000}}}");
++        }
++        finally
++        {
++            _gate.Release();
++        }
++    }
++
++    private async Task<string> HandleUnlockAsync(CancellationToken cancellationToken)
++    {
++        await _gate.WaitAsync(cancellationToken);
++        try
++        {
++            await _camera.RestoreAsync(cancellationToken);
++            _locked = false;
++            _minEpoch = 0;
++            return "{\"locked\":false}";
++        }
++        finally
++        {
++            _gate.Release();
++        }
++    }
++
++    private async Task<string> HandleMeasureAsync(Dictionary<string, string> query, CancellationToken cancellationToken)
++    {
++        var frames = Math.Clamp(TryParseInt(query, "frames") ?? DefaultMeasureFrames, 1, 30);
++        var autoLock = (TryParseInt(query, "autolock") ?? 1) != 0;
++
++        await _gate.WaitAsync(cancellationToken);
++        try
++        {
++            if (!(_locked && _camera.IsOpen))
++            {
++                if (autoLock && _camera.ManualSensor)
++                {
++                    await LockUnderGateAsync(DefaultWhiteBalanceKelvin, null, null, cancellationToken);
++                }
++                else
++                {
++                    await _camera.OpenAsync();
++                    _slopeR = _slopeG = _slopeB = _camera.MeasuresRaw ? 1.0 : TypicalYuvSlope;
++                }
++            }
++
++            var sample = await SampleFramesAsync(frames, WarmupFrames, _locked && _minEpoch > 0 ? _minEpoch : null, cancellationToken);
++            if (sample.Exposure is > 0)
++            {
++                _exposureSeconds = sample.Exposure.Value;
++            }
++
++            var raw = _camera.MeasuresRaw;
++            var (x, y, z) = RgbToRelativeXyz(sample.R, sample.G, sample.B, raw);
++            var slope = AverageSlope();
++            var locked = _locked && _camera.IsOpen;
++            return string.Create(
++                CultureInfo.InvariantCulture,
++                $"{{\"X\":{x:0.000000},\"Y\":{y:0.000000},\"Z\":{z:0.000000}," +
++                $"\"R\":{sample.R:0.000000},\"G\":{sample.G:0.000000},\"B\":{sample.B:0.000000}," +
++                $"\"locked\":{BoolJson(locked)},\"raw\":{BoolJson(raw)}," +
++                $"\"slope\":{slope:0.000000},\"slopeR\":{_slopeR:0.000000},\"slopeG\":{_slopeG:0.000000},\"slopeB\":{_slopeB:0.000000}," +
++                $"\"exposure\":{_exposureSeconds:0.000000},\"clipped\":{sample.Clipped:0.000000},\"frames\":{sample.Frames}}}");
++        }
++        finally
++        {
++            _gate.Release();
++        }
++    }
++
++    private async Task<Sample> LockUnderGateAsync(int kelvin, double? requestedExposure, double? focus, CancellationToken cancellationToken)
++    {
++        var wasOpen = _camera.IsOpen;
 +        await _camera.OpenAsync();
-+        var frameSource = new TaskCompletionSource<FrameMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
++        if (!wasOpen)
++        {
++            // Give auto-exposure a brief moment to settle on the screen before locking.
++            var startFrames = _camera.FramesSeen;
++            var deadline = Environment.TickCount64 + 750;
++            while (_camera.FramesSeen - startFrames < 8 && Environment.TickCount64 < deadline)
++            {
++                await Task.Delay(50, cancellationToken);
++            }
++        }
++
++        await _camera.PrepareAsync(new LockSettings(kelvin, focus), cancellationToken);
++        _locked = true;
++        _minEpoch = 0;
++
++        int? minEpoch = null;
++        if (requestedExposure is > 0)
++        {
++            var outcome = await _camera.SetExposureAsync(requestedExposure.Value, cancellationToken);
++            _exposureSeconds = outcome.Actual ?? outcome.Nominal;
++            _minEpoch = outcome.Epoch;
++            minEpoch = outcome.Epoch;
++        }
++
++        var sample = await SampleFramesAsync(frames: 4, skip: WarmupFrames, minEpoch, cancellationToken);
++        var minExp = _camera.MinExposureNs / 1e9;
++        var maxExp = _camera.MaxExposureNs / 1e9;
++        var currentExp = sample.Exposure is > 0 ? sample.Exposure.Value : (_exposureSeconds > 0 ? _exposureSeconds : 1.0 / 60.0);
++        var roughSlope = _camera.MeasuresRaw ? 1.0 : TypicalYuvSlope;
++
++        if (requestedExposure is not > 0)
++        {
++            for (var attempt = 0; attempt < 3; attempt++)
++            {
++                var peak = Math.Max(sample.R, Math.Max(sample.G, sample.B));
++                var needsChange = sample.Clipped > ClipThreshold || peak > MaxGoodPeak || peak < MinGoodPeak;
++                if (!needsChange)
++                {
++                    break;
++                }
++
++                var nextExp = sample.Clipped > ClipThreshold
++                    ? currentExp * 0.5
++                    : currentExp * Math.Pow(TargetPeak / Math.Max(peak, 1.0), 1.0 / roughSlope);
++                nextExp = Math.Clamp(nextExp, minExp, maxExp);
++                if (Math.Abs(nextExp - currentExp) / Math.Max(currentExp, 1e-9) < 0.05)
++                {
++                    break;
++                }
++
++                var outcome = await _camera.SetExposureAsync(nextExp, cancellationToken);
++                _minEpoch = outcome.Epoch;
++                currentExp = outcome.Actual ?? outcome.Nominal;
++                sample = await SampleFramesAsync(frames: 4, skip: WarmupFrames, outcome.Epoch, cancellationToken);
++                if (sample.Exposure is > 0)
++                {
++                    currentExp = sample.Exposure.Value;
++                }
++            }
++        }
++
++        _exposureSeconds = currentExp;
++        if (_camera.MeasuresRaw)
++        {
++            _slopeR = _slopeG = _slopeB = 1.0;
++        }
++        else
++        {
++            _slopeR = _slopeG = _slopeB = TypicalYuvSlope;
++            var peak = Math.Max(sample.R, Math.Max(sample.G, sample.B));
++            var halfExp = currentExp * 0.5;
++            if (sample.Clipped <= ClipThreshold && peak > 20.0 && halfExp >= minExp)
++            {
++                try
++                {
++                    var halfOutcome = await _camera.SetExposureAsync(halfExp, cancellationToken);
++                    var shorter = await SampleFramesAsync(frames: 4, skip: WarmupFrames, halfOutcome.Epoch, cancellationToken);
++                    var actualHalf = shorter.Exposure ?? halfOutcome.Actual ?? halfOutcome.Nominal;
++                    var restoreOutcome = await _camera.SetExposureAsync(currentExp, cancellationToken);
++                    _minEpoch = restoreOutcome.Epoch;
++                    _exposureSeconds = restoreOutcome.Actual ?? restoreOutcome.Nominal;
++                    var ratio = actualHalf > 0 ? currentExp / actualHalf : 2.0;
++                    if (ratio > 1.1)
++                    {
++                        _slopeR = ComputeSlope(sample.R, shorter.R, ratio);
++                        _slopeG = ComputeSlope(sample.G, shorter.G, ratio);
++                        _slopeB = ComputeSlope(sample.B, shorter.B, ratio);
++                    }
++                }
++                catch (Exception exception) when (exception is not OperationCanceledException)
++                {
++                    // Keep TypicalYuvSlope if half-exposure measurement failed.
++                    try
++                    {
++                        var restoreOutcome = await _camera.SetExposureAsync(currentExp, cancellationToken);
++                        _minEpoch = restoreOutcome.Epoch;
++                    }
++                    catch (Exception)
++                    {
++                    }
++                }
++            }
++        }
++
++        return sample;
++    }
++
++    private async Task<Sample> SampleFramesAsync(int frames, int skip, int? minEpoch, CancellationToken cancellationToken)
++    {
++        var done = new TaskCompletionSource<Sample>(TaskCreationOptions.RunContinuationsAsynchronously);
++        var skipped = 0;
++        var count = 0;
++        double sumR = 0, sumG = 0, sumB = 0, maxClipped = 0;
++        double? lastExposure = null;
++
 +        using var subscription = _camera.StartStream(
 +            new RegionSpec(0.5, 0.5, 0.5, 0.5, 1),
-+            frame => frameSource.TrySetResult(frame));
-+        var frame = await frameSource.Task.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
++            frame =>
++            {
++                if (minEpoch is { } target && frame.Epoch < target)
++                {
++                    return;
++                }
 +
-+        static double Linear(double v)
++                if (skipped < skip)
++                {
++                    skipped++;
++                    return;
++                }
++
++                if (count >= frames)
++                {
++                    return;
++                }
++
++                sumR += frame.Red.Mean;
++                sumG += frame.Green.Mean;
++                sumB += frame.Blue.Mean;
++                maxClipped = Math.Max(maxClipped, Math.Max(frame.Red.Clipped, Math.Max(frame.Green.Clipped, frame.Blue.Clipped)));
++                if (frame.Exposure is > 0)
++                {
++                    lastExposure = frame.Exposure;
++                }
++
++                count++;
++                if (count >= frames)
++                {
++                    done.TrySetResult(new Sample(sumR / count, sumG / count, sumB / count, maxClipped, lastExposure, count));
++                }
++            });
++
++        return await done.Task.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
++    }
++
++    private static (double X, double Y, double Z) RgbToRelativeXyz(double r255, double g255, double b255, bool isLinearRaw)
++    {
++        static double SrgbToLinear(double v)
 +        {
 +            v = Math.Clamp(v, 0.0, 1.0);
 +            return v <= 0.04045 ? v / 12.92 : Math.Pow((v + 0.055) / 1.055, 2.4);
 +        }
 +
-+        var r = Linear(frame.Red.Mean);
-+        var g = Linear(frame.Green.Mean);
-+        var b = Linear(frame.Blue.Mean);
++        var r = isLinearRaw ? Math.Clamp(r255 / 255.0, 0.0, 1.0) : SrgbToLinear(r255 / 255.0);
++        var g = isLinearRaw ? Math.Clamp(g255 / 255.0, 0.0, 1.0) : SrgbToLinear(g255 / 255.0);
++        var b = isLinearRaw ? Math.Clamp(b255 / 255.0, 0.0, 1.0) : SrgbToLinear(b255 / 255.0);
 +        var x = ((0.4124 * r) + (0.3576 * g) + (0.1805 * b)) * 100.0;
 +        var y = ((0.2126 * r) + (0.7152 * g) + (0.0722 * b)) * 100.0;
 +        var z = ((0.0193 * r) + (0.1192 * g) + (0.9505 * b)) * 100.0;
 +        return (x, y, z);
 +    }
 +
++    private static double ComputeSlope(double full, double shorter, double exposureRatio) =>
++        full > 1.0 && shorter > 1.0 && exposureRatio > 1.0
++            ? Math.Clamp(Math.Log(full / shorter) / Math.Log(exposureRatio), 0.2, 1.2)
++            : TypicalYuvSlope;
++
++    private double AverageSlope() => (_slopeR + _slopeG + _slopeB) / 3.0;
++
++    private static (string Route, Dictionary<string, string> Query) SplitPath(string rawPath)
++    {
++        var query = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
++        var q = rawPath.IndexOf('?');
++        if (q < 0)
++        {
++            return (rawPath, query);
++        }
++
++        var route = rawPath[..q];
++        foreach (var part in rawPath[(q + 1)..].Split('&', StringSplitOptions.RemoveEmptyEntries))
++        {
++            var eq = part.IndexOf('=');
++            if (eq > 0)
++            {
++                query[Uri.UnescapeDataString(part[..eq])] = Uri.UnescapeDataString(part[(eq + 1)..]);
++            }
++        }
++
++        return (route, query);
++    }
++
++    private static int? TryParseInt(Dictionary<string, string> query, string key) =>
++        query.TryGetValue(key, out var text) && int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) ? value : null;
++
++    private static double? TryParseDouble(Dictionary<string, string> query, string key) =>
++        query.TryGetValue(key, out var text) && double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) && double.IsFinite(value) ? value : null;
++
++    private static string BoolJson(bool value) => value ? "true" : "false";
++
++    private static string EscapeJson(string value) => JsonEncodedText.Encode(value).ToString();
++
 +    public void Dispose()
 +    {
++        _camera.ModeChanged -= OnModeChanged;
 +        _stopping.Cancel();
 +        _listener.Stop();
 +        _stopping.Dispose();
 +    }
++
++    private readonly record struct Sample(double R, double G, double B, double Clipped, double? Exposure, int Frames);
 +}

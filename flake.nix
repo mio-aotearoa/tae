@@ -248,13 +248,82 @@
           argyllcms = self.packages.${system}.argyllcms;
         in
         {
-          argyllcms-tools = pkgs.runCommand "argyllcms-tools" { } ''
-            test -x ${argyllcms}/bin/tae-iphone
-            test -x ${argyllcms}/bin/tae-android
-            ${argyllcms}/bin/tae-iphone --help
-            ${argyllcms}/bin/tae-android --help
-            touch $out
-          '';
+          argyllcms-tools =
+            pkgs.runCommand "argyllcms-tools"
+              {
+                nativeBuildInputs = [ pkgs.python3 ];
+              }
+              ''
+                test -x ${argyllcms}/bin/tae-iphone
+                test -x ${argyllcms}/bin/tae-android
+                ${argyllcms}/bin/tae-iphone --help
+                ${argyllcms}/bin/tae-android --help
+
+                # End-to-end mock Android probe test: lock -> reference -> target -> unlock.
+                python3 - <<'PY' &
+                import json, sys
+                from http.server import BaseHTTPRequestHandler, HTTPServer
+                from urllib.parse import urlparse, parse_qs
+
+                state = {"locked": False, "measure_calls": 0}
+                class Handler(BaseHTTPRequestHandler):
+                    def log_message(self, *args): pass
+                    def do_GET(self):
+                        u = urlparse(self.path)
+                        q = parse_qs(u.query)
+                        if u.path == "/tae/info":
+                            body = {"kind": "android", "sensors": ["camera"], "model": "MockPhone", "locked": state["locked"], "raw": True}
+                        elif u.path == "/tae/lock":
+                            state["locked"] = True
+                            body = {"locked": True, "raw": True, "exposure": 0.016, "slope": 1.0, "slopeR": 1.0, "slopeG": 1.0, "slopeB": 1.0, "R": 160.0, "G": 160.0, "B": 160.0, "clipped": 0.0}
+                        elif u.path == "/tae/measure":
+                            state["measure_calls"] += 1
+                            if not state["locked"] and q.get("autolock", ["1"])[0] != "0":
+                                state["locked"] = True
+                            if state["measure_calls"] in (1, 3):
+                                r, g, b = 160.0, 160.0, 160.0
+                            else:
+                                r, g, b = 150.0, 160.0, 175.0
+                            body = {"X": 59.0, "Y": 62.7, "Z": 68.0, "R": r, "G": g, "B": b, "locked": state["locked"], "raw": True, "slope": 1.0, "slopeR": 1.0, "slopeG": 1.0, "slopeB": 1.0, "exposure": 0.016, "clipped": 0.0, "frames": 8}
+                        elif u.path == "/tae/unlock":
+                            state["locked"] = False
+                            body = {"locked": False}
+                        else:
+                            body = {"error": "unknown path"}
+                        data = json.dumps(body).encode()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+                srv = HTTPServer(("127.0.0.1", 18766), Handler)
+                open("mock.ready", "w").close()
+                for _ in range(12):
+                    srv.handle_request()
+                assert state["locked"] is False, f"expected camera unlocked at end, got {state}"
+                PY
+                SERVER_PID=$!
+                for _ in $(seq 1 50); do
+                  test -f mock.ready && break
+                  sleep 0.05
+                done
+                test -f mock.ready
+
+                ${argyllcms}/bin/tae-android --host 127.0.0.1 --port 18766 --lock --out ref.ti3
+                grep -q "CTI3" ref.ti3
+                ${argyllcms}/bin/tae-android --host 127.0.0.1 --port 18766 --out target.ti3
+                grep -q "CTI3" target.ti3
+                ${argyllcms}/bin/tae-android --host 127.0.0.1 --port 18766 --unlock
+
+                ${self.packages.${system}.softcal-cli}/bin/softcal-cli match-white \
+                  --host 127.0.0.1 --port 18766 --current 100 100 100 --once --no-prompt > match.out
+                cat match.out
+                grep -q "recommended=" match.out
+                grep -qv "recommended=100 / 100 / 100" match.out
+
+                wait $SERVER_PID
+                touch $out
+              '';
           softcal-cli-selftest = pkgs.runCommand "softcal-cli-selftest" { } ''
             ${self.packages.${system}.softcal-cli}/bin/softcal-cli selftest
             touch $out
