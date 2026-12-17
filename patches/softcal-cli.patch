@@ -1,0 +1,264 @@
+diff --git a/SoftColorCalibrator.slnx b/SoftColorCalibrator.slnx
+index d9adf38..9204cd0 100644
+--- a/SoftColorCalibrator.slnx
++++ b/SoftColorCalibrator.slnx
+@@ -1,6 +1,7 @@
+ <Solution>
+   <Folder Name="/src/">
+     <Project Path="src/SoftCal.App/SoftCal.App.csproj" />
++    <Project Path="src/SoftCal.Cli/SoftCal.Cli.csproj" />
+     <Project Path="src/SoftCal.Core/SoftCal.Core.csproj" />
+     <Project Path="src/SoftCal.Icc/SoftCal.Icc.csproj" />
+     <Project Path="src/SoftCal.Instruments.Phone/SoftCal.Instruments.Phone.csproj" />
+diff --git a/src/SoftCal.Cli/Program.cs b/src/SoftCal.Cli/Program.cs
+new file mode 100644
+index 0000000..efaaade
+--- /dev/null
++++ b/src/SoftCal.Cli/Program.cs
+@@ -0,0 +1,224 @@
++using System.Globalization;
++using SoftCal.Core.Advisor;
++using SoftCal.Core.Color;
++
++namespace SoftCal.Cli;
++
++/// <summary>
++/// Cross-platform command line for Soft Color Calibrator. It uses SoftCal.Core only, so it builds and runs on
++/// Windows, Linux and macOS, and can be called by the tae launcher on every desktop platform.
++/// </summary>
++internal static class Program
++{
++    private static int Main(string[] args)
++    {
++        CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
++        CultureInfo.CurrentUICulture = CultureInfo.InvariantCulture;
++        if (args.Length == 0)
++        {
++            Usage();
++            return 2;
++        }
++
++        try
++        {
++            return args[0] switch
++            {
++                "selftest" => SelfTest(),
++                "error" => WhiteError(args[1..]),
++                "white-diff" => WhiteDiff(args[1..]),
++                "next-gains" => NextGains(args[1..]),
++                "-h" or "--help" or "help" => Help(),
++                _ => Unknown(args[0]),
++            };
++        }
++        catch (Exception ex) when (ex is ArgumentException or FormatException or IndexOutOfRangeException or InvalidOperationException)
++        {
++            Console.Error.WriteLine($"softcal-cli: {ex.Message}");
++            return 2;
++        }
++    }
++
++    private static int Help()
++    {
++        Usage();
++        return 0;
++    }
++
++    private static int Unknown(string command)
++    {
++        Console.Error.WriteLine($"softcal-cli: unknown command: {command}");
++        Usage();
++        return 2;
++    }
++
++    private static void Usage()
++    {
++        Console.Error.WriteLine(
++            """
++            softcal-cli — Soft Color Calibrator without the Windows desktop UI
++
++            USAGE
++              softcal-cli selftest
++              softcal-cli error <x> <y> [--target-x <x>] [--target-y <y>]
++              softcal-cli white-diff <measured r g b> <reference r g b> [--slope <s>]
++              softcal-cli next-gains --current <r> <g> <b> --diff <red> <blue> [--cap <n>] [--gamma <g>]
++            """);
++    }
++
++    private static int SelfTest()
++    {
++        var ok = true;
++        static void Check(bool condition, string name)
++        {
++            if (!condition)
++            {
++                Console.Error.WriteLine($"FAIL {name}");
++                throw new InvalidOperationException(name);
++            }
++
++            Console.WriteLine($"ok   {name}");
++        }
++
++        var white = Illuminants.D65;
++        Check(Math.Abs(ChromaticityDistance(white, white)) < 1e-12, "identical whites have zero error");
++        var d65Lab = Lab.FromXyz(white.ToXyz(), white.ToXyz());
++        Check(Math.Abs(d65Lab.L - 100) < 1e-9, "D65 XYZ maps to L*=100");
++        var redder = new Chromaticity(0.33, 0.33);
++        Check(ChromaticityDistance(white, redder) > 0, "blue error is positive");
++        var sample = new WhiteSample(new Vec3(200, 180, 170), new Vec3(WhiteSample.TypicalSlope, WhiteSample.TypicalSlope, WhiteSample.TypicalSlope), 0.1);
++        var reference = new WhiteSample(new Vec3(200, 180, 180), new Vec3(WhiteSample.TypicalSlope, WhiteSample.TypicalSlope, WhiteSample.TypicalSlope), 0.1);
++        var diff = WhiteMath.Difference(sample, reference);
++        Check(Math.Abs(diff.Red - 1) < 1e-9 && diff.Blue < 1, "red and blue ratios computed");
++        var next = WhiteMath.NextGains(new RgbGains(100, 100, 100), diff, WhiteJacobian.Initial(), 100);
++        Check(next.Red >= 1 && next.Green >= 1 && next.Blue >= 1 && next.Max <= 100, "gains stay in range");
++        Console.WriteLine(ok ? "selftest passed" : "selftest failed");
++        return ok ? 0 : 1;
++    }
++
++    private static double ChromaticityDistance(Chromaticity a, Chromaticity b) => a.ToUvPrime().DistanceTo(b.ToUvPrime());
++
++    private static int WhiteError(string[] args)
++    {
++        if (args.Length < 2)
++        {
++            throw new ArgumentException("error expects x and y");
++        }
++
++        var x = Parse(args[0]);
++        var y = Parse(args[1]);
++        var tx = 0.3127;
++        var ty = 0.3290;
++        for (var i = 2; i < args.Length; i += 2)
++        {
++            switch (args[i])
++            {
++                case "--target-x":
++                    tx = Parse(args[i + 1]);
++                    break;
++                case "--target-y":
++                    ty = Parse(args[i + 1]);
++                    break;
++                default:
++                    throw new ArgumentException($"unknown option: {args[i]}");
++            }
++        }
++
++        var target = new Chromaticity(tx, ty);
++        var measured = new Chromaticity(x, y);
++        var whiteXyz = target.ToXyz();
++        var deltaE = DeltaE.Ciede2000(Lab.FromXyz(measured.ToXyz(), whiteXyz), Lab.FromXyz(target.ToXyz(), whiteXyz));
++        var uv = ChromaticityDistance(measured, target);
++        Console.WriteLine(String.Create(CultureInfo.InvariantCulture,
++            $"target x={tx:0.0000} y={ty:0.0000} measured x={x:0.0000} y={y:0.0000} dE00={deltaE:0.000} dE76={DeltaE.Cie76(Lab.FromXyz(measured.ToXyz(), whiteXyz), Lab.FromXyz(target.ToXyz(), whiteXyz)):0.000} dUV={uv:0.00000}"));
++        return 0;
++    }
++
++    private static int WhiteDiff(string[] args)
++    {
++        if (args.Length < 6)
++        {
++            throw new ArgumentException("white-diff expects measured r g b and reference r g b");
++        }
++
++        var slope = WhiteSample.TypicalSlope;
++        var numbers = new List<double>();
++        for (var i = 0; i < args.Length; i++)
++        {
++            if (args[i] == "--slope")
++            {
++                slope = Parse(args[++i]);
++            }
++            else
++            {
++                numbers.Add(Parse(args[i]));
++            }
++        }
++
++        if (numbers.Count != 6)
++        {
++            throw new ArgumentException("white-diff expects 6 channel values");
++        }
++
++        var slopes = new Vec3(slope, slope, slope);
++        var white = new WhiteSample(new Vec3(numbers[0], numbers[1], numbers[2]), slopes, 1);
++        var reference = new WhiteSample(new Vec3(numbers[3], numbers[4], numbers[5]), slopes, 1);
++        var diff = WhiteMath.Difference(white, reference);
++        Console.WriteLine(String.Create(CultureInfo.InvariantCulture,
++            $"red={diff.Red:0.0000} blue={diff.Blue:0.0000} size={diff.Size:0.0000} tint={diff.Tint ?? "none"} ({diff.Brief()})"));
++        return 0;
++    }
++
++    private static int NextGains(string[] args)
++    {
++        var current = new RgbGains(100, 100, 100);
++        var cap = 100;
++        var gamma = 2.2;
++        double? diffRed = null;
++        double? diffBlue = null;
++        for (var i = 0; i < args.Length; i++)
++        {
++            switch (args[i])
++            {
++                case "--current":
++                    if (i + 3 >= args.Length)
++                    {
++                        throw new ArgumentException("--current expects r g b");
++                    }
++
++                    current = new RgbGains((int)Parse(args[i + 1]), (int)Parse(args[i + 2]), (int)Parse(args[i + 3]));
++                    i += 3;
++                    break;
++                case "--diff":
++                    if (i + 2 >= args.Length)
++                    {
++                        throw new ArgumentException("--diff expects red and blue");
++                    }
++
++                    diffRed = Parse(args[i + 1]);
++                    diffBlue = Parse(args[i + 2]);
++                    i += 2;
++                    break;
++                case "--cap":
++                    cap = (int)Parse(args[++i]);
++                    break;
++                case "--gamma":
++                    gamma = Parse(args[++i]);
++                    break;
++                default:
++                    throw new ArgumentException($"unknown argument: {args[i]}");
++            }
++        }
++
++        if (diffRed is null || diffBlue is null)
++        {
++            throw new ArgumentException("next-gains expects --diff red blue");
++        }
++
++        var next = WhiteMath.NextGains(current, new WhiteDifference(diffRed.Value, diffBlue.Value), WhiteJacobian.Initial(gamma), cap);
++        Console.WriteLine(next.ToString());
++        return 0;
++    }
++
++    private static double Parse(string text) => double.Parse(text, CultureInfo.InvariantCulture);
++}
+diff --git a/src/SoftCal.Cli/SoftCal.Cli.csproj b/src/SoftCal.Cli/SoftCal.Cli.csproj
+new file mode 100644
+index 0000000..2d1c4c7
+--- /dev/null
++++ b/src/SoftCal.Cli/SoftCal.Cli.csproj
+@@ -0,0 +1,16 @@
++<Project Sdk="Microsoft.NET.Sdk">
++
++  <PropertyGroup>
++    <OutputType>Exe</OutputType>
++    <TargetFramework>net10.0</TargetFramework>
++    <RootNamespace>SoftCal.Cli</RootNamespace>
++    <AssemblyName>softcal-cli</AssemblyName>
++    <Description>SoftCal command line: the cross-platform part of Soft Color Calibrator for tae.</Description>
++    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
++  </PropertyGroup>
++
++  <ItemGroup>
++    <ProjectReference Include="..\SoftCal.Core\SoftCal.Core.csproj" />
++  </ItemGroup>
++
++</Project>

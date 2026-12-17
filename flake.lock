@@ -1,0 +1,102 @@
+{
+  "nodes": {
+    "argyll": {
+      "flake": false,
+      "locked": {
+        "narHash": "sha256-jMnH707/tTAnhn+X4Q8UXPPMTKqghA1AvdsY0THljYM=",
+        "type": "file",
+        "url": "https://www.argyllcms.com/Argyll_V3.5.0_src.zip"
+      },
+      "original": {
+        "type": "file",
+        "url": "https://www.argyllcms.com/Argyll_V3.5.0_src.zip"
+      }
+    },
+    "d65": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1794709147,
+        "narHash": "sha256-Ym9Ng9zYH156C/dsobJu8kKuBqsdaAySoQlIq1OT9dg=",
+        "owner": "Tinnci",
+        "repo": "d65",
+        "rev": "0c338d85e5990a1b74925861abb4b367b05d79d8",
+        "type": "github"
+      },
+      "original": {
+        "owner": "Tinnci",
+        "repo": "d65",
+        "type": "github"
+      }
+    },
+    "displaycal": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1576325782,
+        "narHash": "sha256-mh8Nf7JUU/5vjCwJD6MGBC8nS7FW0x7O5A2ImeBqYQ8=",
+        "type": "tarball",
+        "url": "https://displaycal.net/download/DisplayCAL.tar.gz"
+      },
+      "original": {
+        "type": "tarball",
+        "url": "https://displaycal.net/download/DisplayCAL.tar.gz"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1797314405,
+        "narHash": "sha256-rrESBejJ76eo7ISTjkVgk3qG+mdCPpFF0JBjiuhNygU=",
+        "rev": "082643466abda56ec087bdb1279e1e1777d9c5ca",
+        "type": "tarball",
+        "url": "https://releases.nixos.org/nixpkgs/nixpkgs-27.05pre1143038.082643466abd/nixexprs.tar.zst"
+      },
+      "original": {
+        "type": "tarball",
+        "url": "https://nixos.org/channels/nixpkgs-unstable/nixexprs.tar.zst"
+      }
+    },
+    "openvpcal": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1769507253,
+        "narHash": "sha256-HP71W5cxMtGTqAPhKEPapBgNBBfdPr9MvotQ9Ar8h/w=",
+        "owner": "Netflix",
+        "repo": "OpenVPCal",
+        "rev": "43f3a1adeb0ee7e59b21a12e66db01e5bbdc1179",
+        "type": "github"
+      },
+      "original": {
+        "owner": "Netflix",
+        "repo": "OpenVPCal",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "argyll": "argyll",
+        "d65": "d65",
+        "displaycal": "displaycal",
+        "nixpkgs": "nixpkgs",
+        "openvpcal": "openvpcal",
+        "soft-color-calibrator": "soft-color-calibrator"
+      }
+    },
+    "soft-color-calibrator": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796310951,
+        "narHash": "sha256-sbF4W8Z6GJ4szk23LOrmtT0Tu4OSLFHa1dZYanL9acE=",
+        "owner": "alexandrewillame",
+        "repo": "soft-color-calibrator",
+        "rev": "03b62e0fa756759e9ee54d1091dedd9216939ff1",
+        "type": "github"
+      },
+      "original": {
+        "owner": "alexandrewillame",
+        "repo": "soft-color-calibrator",
+        "type": "github"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
