@@ -261,7 +261,7 @@
 
                 # End-to-end mock Android probe test: lock -> reference -> target -> unlock.
                 python3 - <<'PY' &
-                import json, sys
+                import json
                 from http.server import BaseHTTPRequestHandler, HTTPServer
                 from urllib.parse import urlparse, parse_qs
 
@@ -296,27 +296,29 @@
                         self.send_header("Content-Length", str(len(data)))
                         self.end_headers()
                         self.wfile.write(data)
-                srv = HTTPServer(("127.0.0.1", 18766), Handler)
-                open("mock.ready", "w").close()
+                srv = HTTPServer(("127.0.0.1", 0), Handler)
+                with open("mock.port", "w") as f:
+                    f.write(str(srv.server_port))
                 for _ in range(12):
                     srv.handle_request()
                 assert state["locked"] is False, f"expected camera unlocked at end, got {state}"
                 PY
                 SERVER_PID=$!
+                trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
                 for _ in $(seq 1 50); do
-                  test -f mock.ready && break
+                  test -s mock.port && break
                   sleep 0.05
                 done
-                test -f mock.ready
+                PORT=$(cat mock.port)
 
-                ${argyllcms}/bin/tae-android --host 127.0.0.1 --port 18766 --lock --out ref.ti3
+                ${argyllcms}/bin/tae-android --host 127.0.0.1 --port "$PORT" --lock --out ref.ti3
                 grep -q "CTI3" ref.ti3
-                ${argyllcms}/bin/tae-android --host 127.0.0.1 --port 18766 --out target.ti3
+                ${argyllcms}/bin/tae-android --host 127.0.0.1 --port "$PORT" --out target.ti3
                 grep -q "CTI3" target.ti3
-                ${argyllcms}/bin/tae-android --host 127.0.0.1 --port 18766 --unlock
+                ${argyllcms}/bin/tae-android --host 127.0.0.1 --port "$PORT" --unlock
 
                 ${self.packages.${system}.softcal-cli}/bin/softcal-cli match-white \
-                  --host 127.0.0.1 --port 18766 --current 100 100 100 --once --no-prompt > match.out
+                  --host 127.0.0.1 --port "$PORT" --current 100 100 100 --once --no-prompt > match.out
                 cat match.out
                 grep -q "recommended=" match.out
                 grep -qv "recommended=100 / 100 / 100" match.out

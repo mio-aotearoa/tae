@@ -28,7 +28,7 @@ new file mode 100644
 index 0000000..1111111
 --- /dev/null
 +++ b/spectro/taemeasure.c
-@@ -0,0 +1,616 @@
+@@ -0,0 +1,619 @@
 +/*
 + * tae measure tools for ArgyllCMS.
 + *
@@ -89,32 +89,33 @@ index 0000000..1111111
 +typedef struct {
 +    int r, g, b;
 +    double X, Y, Z;
-+    int has_cam_rgb;
-+    double cam_r, cam_g, cam_b;
-+    double slope;
-+    double exposure;
-+    double clipped;
-+    int locked;
-+    int raw;
 +} tae_patch;
 +
 +static const char *prog = "tae-measure";
 +
 +static void usage(void) {
-+    fprintf(stderr,
-+        "usage: %s --host <address> [--port <n>] [--patches \"r,g,b;r,g,b;...\"] [--out <file.ti3>] [--timeout <sec>]\n"
-+        "       [--lock | --lock-only] [--unlock] [--kelvin <K>] [--exposure <sec>] [--frames <n>] [--no-autolock]\n"
-+        "  Reads display measurements from the phone app and writes an Argyll .ti3 file.\n"
-+        "  Default patch: 255,255,255 (white).\n"
-+        "  Default port: 8765 for tae-iphone, 8766 for tae-android.\n"
-+        "  Android camera lock options:\n"
-+        "    --lock           Lock exposure, white balance and focus before measuring.\n"
-+        "    --lock-only      Lock the camera and exit without measuring.\n"
-+        "    --unlock         Restore automatic camera settings (alone, or after measuring).\n"
-+        "    --kelvin <K>     White-balance preset in Kelvin for --lock (default 6500).\n"
-+        "    --exposure <s>   Explicit exposure time in seconds for --lock.\n"
-+        "    --frames <n>     Frames to average per measurement (1..30, default 8).\n"
-+        "    --no-autolock    Do not auto-lock the camera on /tae/measure.\n", prog);
++    if (strstr(prog, "android")) {
++        fprintf(stderr,
++            "usage: %s --host <address> [--port <n>] [--patches \"r,g,b;r,g,b;...\"] [--out <file.ti3>] [--timeout <sec>]\n"
++            "       [--lock | --lock-only] [--unlock] [--kelvin <K>] [--exposure <sec>] [--frames <n>] [--no-autolock]\n"
++            "  Reads display measurements from the phone app and writes an Argyll .ti3 file.\n"
++            "  Default patch: 255,255,255 (white).\n"
++            "  Default port: 8766.\n"
++            "  Android camera lock options:\n"
++            "    --lock           Lock exposure, white balance and focus before measuring.\n"
++            "    --lock-only      Lock the camera and exit without measuring.\n"
++            "    --unlock         Restore automatic camera settings (alone, or after measuring).\n"
++            "    --kelvin <K>     White-balance preset in Kelvin for --lock (default 6500).\n"
++            "    --exposure <s>   Explicit exposure time in seconds for --lock.\n"
++            "    --frames <n>     Frames to average per measurement (1..30, default 8).\n"
++            "    --no-autolock    Do not auto-lock the camera on /tae/measure.\n", prog);
++    } else {
++        fprintf(stderr,
++            "usage: %s --host <address> [--port <n>] [--patches \"r,g,b;r,g,b;...\"] [--out <file.ti3>] [--timeout <sec>]\n"
++            "  Reads display measurements from the phone app and writes an Argyll .ti3 file.\n"
++            "  Default patch: 255,255,255 (white).\n"
++            "  Default port: 8765.\n", prog);
++    }
 +}
 +
 +#ifdef _WIN32
@@ -415,6 +416,10 @@ index 0000000..1111111
 +        fprintf(stderr, "%s: camera lock/frame options apply only to the Android camera probe\n", prog);
 +        return 2;
 +    }
++    if (lock_only && do_unlock) {
++        fprintf(stderr, "%s: --lock-only cannot be combined with --unlock\n", prog);
++        return 2;
++    }
 +    if (kelvin <= 0) {
 +        fprintf(stderr, "%s: --kelvin must be greater than 0\n", prog);
 +        return 2;
@@ -560,29 +565,27 @@ index 0000000..1111111
 +        }
 +        {
 +            int ok_r = 0, ok_g = 0, ok_b = 0, ok_s = 0, ok_e = 0, ok_c = 0, ok_l = 0, ok_raw = 0;
-+            patches[i].cam_r = json_number(reply, "R", &ok_r);
-+            patches[i].cam_g = json_number(reply, "G", &ok_g);
-+            patches[i].cam_b = json_number(reply, "B", &ok_b);
++            double cam_r = json_number(reply, "R", &ok_r);
++            double cam_g = json_number(reply, "G", &ok_g);
++            double cam_b = json_number(reply, "B", &ok_b);
 +            if (ok_r && ok_g && ok_b) {
-+                patches[i].has_cam_rgb = 1;
-+                patches[i].slope = json_number(reply, "slope", &ok_s);
-+                if (!ok_s) patches[i].slope = 0.45;
-+                patches[i].exposure = json_number(reply, "exposure", &ok_e);
-+                patches[i].clipped = json_number(reply, "clipped", &ok_c);
-+                patches[i].locked = json_bool(reply, "locked", &ok_l);
-+                patches[i].raw = json_bool(reply, "raw", &ok_raw);
++                double slp = json_number(reply, "slope", &ok_s);
++                double exp_s = json_number(reply, "exposure", &ok_e);
++                double clip = json_number(reply, "clipped", &ok_c);
++                int is_locked = json_bool(reply, "locked", &ok_l);
++                int is_raw = json_bool(reply, "raw", &ok_raw);
++                if (!ok_s) slp = 0.45;
 +                fprintf(stderr, "%s: patch %d (%d,%d,%d): camera RGB=(%.3f, %.3f, %.3f) slope=%.3f locked=%s raw=%s exp=%.6fs\n",
 +                        prog, i + 1, patches[i].r, patches[i].g, patches[i].b,
-+                        patches[i].cam_r, patches[i].cam_g, patches[i].cam_b,
-+                        patches[i].slope,
-+                        ok_l && patches[i].locked ? "yes" : "no",
-+                        ok_raw && patches[i].raw ? "yes" : "no",
-+                        ok_e ? patches[i].exposure : 0.0);
-+                if (ok_c && patches[i].clipped > 0.001) {
++                        cam_r, cam_g, cam_b, slp,
++                        ok_l && is_locked ? "yes" : "no",
++                        ok_raw && is_raw ? "yes" : "no",
++                        ok_e ? exp_s : 0.0);
++                if (ok_c && clip > 0.001) {
 +                    fprintf(stderr, "%s: warning: patch %d clipped (%.1f%%); re-lock on the brighter screen or set a shorter --exposure\n",
-+                            prog, i + 1, patches[i].clipped * 100.0);
++                            prog, i + 1, clip * 100.0);
 +                }
-+                if (ok_l && !patches[i].locked) {
++                if (ok_l && !is_locked) {
 +                    fprintf(stderr, "%s: warning: camera is not locked; auto exposure/white-balance will skew screen comparisons\n",
 +                            prog);
 +                }

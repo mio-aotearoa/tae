@@ -15,7 +15,7 @@ new file mode 100644
 index 0000000..8f2c1b9
 --- /dev/null
 +++ b/src/SoftCal.Cli/Program.cs
-@@ -0,0 +1,556 @@
+@@ -0,0 +1,566 @@
 +using System.Globalization;
 +using System.Net.Http;
 +using System.Text.Json;
@@ -324,6 +324,16 @@ index 0000000..8f2c1b9
 +        if (cap < 1)
 +        {
 +            throw new ArgumentException("--cap must be >= 1");
++        }
++
++        if (gamma <= 0)
++        {
++            throw new ArgumentException("--gamma must be greater than 0");
++        }
++
++        if (exposure is <= 0)
++        {
++            throw new ArgumentException("--exposure must be greater than 0");
 +        }
 +
 +        if (kelvin <= 0)
