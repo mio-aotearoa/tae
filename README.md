@@ -59,6 +59,8 @@ ls result/bin              # no "tae" binary
 Individual outputs: `tae-cli`, `tae-gui`, `argyllcms`, `displaycal`, `softcal-cli`,
 `d65`, `openvpcal-cli`.
 
+Run the Nix-managed smoke tests with `nix flake check`.
+
 `nix run . -- -?` runs `dispcal`. `nix run .#d65 -- selftest` and other per-tool
 apps are available too.
 

@@ -240,6 +240,34 @@
     {
       packages = allPackages;
 
+      # Nix-managed smoke tests for the patched tools and CLI self-tests.
+      checks = forAllSystems (
+        system:
+        let
+          pkgs = import nixpkgs { inherit system; };
+          argyllcms = self.packages.${system}.argyllcms;
+        in
+        {
+          argyllcms-tools = pkgs.runCommand "argyllcms-tools" { } ''
+            test -x ${argyllcms}/bin/tae-iphone
+            test -x ${argyllcms}/bin/tae-android
+            ${argyllcms}/bin/tae-iphone --help
+            ${argyllcms}/bin/tae-android --help
+            touch $out
+          '';
+          softcal-cli-selftest = pkgs.runCommand "softcal-cli-selftest" { } ''
+            ${self.packages.${system}.softcal-cli}/bin/softcal-cli selftest
+            touch $out
+          '';
+        }
+        // pkgs.lib.optionalAttrs (self.packages.${system} ? d65) {
+          d65-selftest = pkgs.runCommand "d65-selftest" { } ''
+            ${self.packages.${system}.d65}/bin/d65 selftest
+            touch $out
+          '';
+        }
+      );
+
       apps = forAllSystems (
         system:
         {
