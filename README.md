@@ -64,19 +64,21 @@ apps are available too.
 
 ## Platform support
 
-| Platform | Toolset | softcal-cli | d65 | DisplayCAL / Argyll | OpenVPCal | SoftCal phone apps |
+| Platform | Toolset | softcal-cli | d65 | DisplayCAL / Argyll | OpenVPCal | Phone probe app |
 | --- | --- | --- | --- | --- | --- | --- |
 | Linux (x86_64, aarch64) | Nix | Nix | SwiftPM (Nix) | nixpkgs | launcher | n/a |
 | macOS (x86_64, arm64) | Nix | Nix | SwiftPM (Nix) | nixpkgs | launcher | n/a |
 | Windows | manual / WSL | `dotnet build src/SoftCal.Cli -c Release` | SwiftPM / repo build | upstream installers | launcher script | n/a |
-| Android | n/a | n/a | n/a | n/a | n/a | `src/SoftCal.Phone` |
-| iOS / iPadOS | n/a | n/a | `Apps/D65Probe` | n/a | n/a | `src/SoftCal.Phone.iOS` |
+| Android | n/a | n/a | n/a | n/a | n/a | `src/SoftCal.Phone` (patched SoftCal Camera, `tae-android`) |
+| iOS / iPadOS | n/a | n/a | `Apps/D65Probe` | n/a | n/a | `Apps/D65Probe` (patched D65Probe, `tae-iphone`) |
 
 Notes:
 
 - Nix builds natively on Linux and macOS only. On Windows, run the tools from the
-  upstream repos (`build.bat`, `dotnet build`, SwiftPM). Phone probes are built from
-  the upstream repos with their existing scripts (`build-phone.bat`, `build-ios.sh`).
+  upstream repos (`build.bat`, `dotnet build`, SwiftPM). `build-phone.bat` builds the
+  patched SoftCal Camera app. On iOS, build the patched D65Probe app (`Apps/D65Probe`)
+  on macOS with Xcode and XcodeGen (`project.yml`); `build-ios.sh` builds the upstream
+  SoftCal iOS app instead.
 - The `displaycal` input is the archive from `displaycal.net` (3.8.9.3). That release is
   Python 2.6–2.7 only and cannot run on current Python. The flake therefore uses the
   maintained Python 3 DisplayCAL (3.9.19) from nixpkgs, same project.
