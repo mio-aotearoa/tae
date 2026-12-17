@@ -1,0 +1,166 @@
+diff --git a/src/SoftCal.Phone/MainActivity.cs b/src/SoftCal.Phone/MainActivity.cs
+index 4b31243..a1f5a11 100644
+--- a/src/SoftCal.Phone/MainActivity.cs
++++ b/src/SoftCal.Phone/MainActivity.cs
+@@ -45,6 +45,7 @@ public sealed class MainActivity : Activity
+     private readonly CancellationTokenSource _serving = new();
+     private PhoneCamera? _camera;
+     private PhoneServer? _server;
++    private TaeMeasureServer? _tae;
+     private Network? _network;
+     private Advertiser? _advertiser;
+     private TurnWatcher? _turns;
+@@ -104,6 +105,7 @@ public sealed class MainActivity : Activity
+         _serving.Cancel();
+         _advertiser?.Unregister();
+         _server?.Dispose();
++        _tae?.Dispose();
+         _turns?.Disable();
+         _camera?.Dispose();
+         _network?.Dispose();
+@@ -148,6 +150,8 @@ public sealed class MainActivity : Activity
+             var server = _server = new PhoneServer(camera, new PhoneDescription(Build.Manufacturer ?? string.Empty, Build.Model ?? string.Empty, "SoftCal Camera " + version));
+             server.StatusChanged += (_, status) => RunOnUiThread(() => Show(status));
+             _ = Task.Run(() => server.RunAsync(_serving.Token));
++            var tae = _tae = new TaeMeasureServer(camera);
++            _ = Task.Run(() => tae.RunAsync(_serving.Token));
+             _advertiser = new Advertiser(this);
+             _advertiser.Failed += (_, line) => RunOnUiThread(() => ShowProblem(line));
+             _advertiser.Register(PhoneName(), server.Port);
+diff --git a/src/SoftCal.Phone/TaeMeasure.cs b/src/SoftCal.Phone/TaeMeasure.cs
+new file mode 100644
+index 0000000..096ac63
+--- /dev/null
++++ b/src/SoftCal.Phone/TaeMeasure.cs
+@@ -0,0 +1,131 @@
++using System.Globalization;
++using System.Net;
++using System.Net.Sockets;
++using System.Text;
++using System.Text.Json;
++using SoftCal.Remote;
++
++namespace SoftCal.Phone;
++
++/// <summary>
++/// Small HTTP probe for the ArgyllCMS tools tae-android / tae-iphone.
++/// It serves GET /tae/info and GET /tae/measure?r=..&amp;g=..&amp;b=.. using the phone camera only.
++/// Camera values are uncalibrated; use them for relative white/grey matching, not for absolute colorimetry.
++/// </summary>
++internal sealed class TaeMeasureServer : IDisposable
++{
++    private const int Port = 8766;
++
++    private readonly PhoneCamera _camera;
++    private readonly TcpListener _listener = new(IPAddress.Any, Port);
++    private readonly CancellationTokenSource _stopping = new();
++
++    public TaeMeasureServer(PhoneCamera camera) => _camera = camera;
++
++    public async Task RunAsync(CancellationToken cancellationToken)
++    {
++        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stopping.Token);
++        _listener.Start();
++        try
++        {
++            while (!linked.IsCancellationRequested)
++            {
++                var client = await _listener.AcceptTcpClientAsync(linked.Token);
++                _ = Task.Run(() => HandleAsync(client, linked.Token), linked.Token);
++            }
++        }
++        catch (OperationCanceledException)
++        {
++        }
++        catch (SocketException)
++        {
++        }
++    }
++
++    private async Task HandleAsync(TcpClient client, CancellationToken cancellationToken)
++    {
++        using (client)
++        {
++            try
++            {
++                using var stream = client.GetStream();
++                using var reader = new StreamReader(stream, Encoding.ASCII, leaveOpen: true);
++                var request = await reader.ReadLineAsync(cancellationToken) ?? string.Empty;
++                while (!string.IsNullOrEmpty(await reader.ReadLineAsync(cancellationToken)))
++                {
++                }
++
++                var parts = request.Split(' ');
++                var path = parts.Length >= 2 ? parts[1] : "/";
++                string body;
++                if (path.StartsWith("/tae/info", StringComparison.Ordinal))
++                {
++                    body = JsonSerializer.Serialize(new
++                    {
++                        kind = "android",
++                        sensors = new[] { "camera" },
++                        model = Android.OS.Build.Manufacturer + " " + Android.OS.Build.Model,
++                    });
++                }
++                else if (path.StartsWith("/tae/measure", StringComparison.Ordinal))
++                {
++                    try
++                    {
++                        var (x, y, z) = await MeasureAsync(cancellationToken);
++                        body = string.Create(CultureInfo.InvariantCulture,
++                            $"{{\"X\":{x:0.000000},\"Y\":{y:0.000000},\"Z\":{z:0.000000}}}");
++                    }
++                    catch (Exception exception)
++                    {
++                        body = JsonSerializer.Serialize(new { error = exception.Message });
++                    }
++                }
++                else
++                {
++                    body = "{\"error\":\"unknown path\"}";
++                }
++
++                var bytes = Encoding.UTF8.GetBytes(body);
++                var header = Encoding.ASCII.GetBytes(
++                    "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n" +
++                    $"Content-Length: {bytes.Length}\r\n\r\n");
++                await stream.WriteAsync(header, cancellationToken);
++                await stream.WriteAsync(bytes, cancellationToken);
++            }
++            catch (Exception exception) when (exception is IOException or OperationCanceledException or SocketException)
++            {
++            }
++        }
++    }
++
++    private async Task<(double X, double Y, double Z)> MeasureAsync(CancellationToken cancellationToken)
++    {
++        await _camera.OpenAsync();
++        var frameSource = new TaskCompletionSource<FrameMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
++        using var subscription = _camera.StartStream(
++            new RegionSpec(0.5, 0.5, 0.5, 0.5, 1),
++            frame => frameSource.TrySetResult(frame));
++        var frame = await frameSource.Task.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
++
++        static double Linear(double v)
++        {
++            v = Math.Clamp(v, 0.0, 1.0);
++            return v <= 0.04045 ? v / 12.92 : Math.Pow((v + 0.055) / 1.055, 2.4);
++        }
++
++        var r = Linear(frame.Red.Mean);
++        var g = Linear(frame.Green.Mean);
++        var b = Linear(frame.Blue.Mean);
++        var x = ((0.4124 * r) + (0.3576 * g) + (0.1805 * b)) * 100.0;
++        var y = ((0.2126 * r) + (0.7152 * g) + (0.0722 * b)) * 100.0;
++        var z = ((0.0193 * r) + (0.1192 * g) + (0.9505 * b)) * 100.0;
++        return (x, y, z);
++    }
++
++    public void Dispose()
++    {
++        _stopping.Cancel();
++        _listener.Stop();
++        _stopping.Dispose();
++    }
++}

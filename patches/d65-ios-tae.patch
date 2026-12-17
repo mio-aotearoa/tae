@@ -1,0 +1,81 @@
+diff --git a/Apps/D65Probe/D65ProbeApp.swift b/Apps/D65Probe/D65ProbeApp.swift
+index a9943ef..c6a5147 100644
+--- a/Apps/D65Probe/D65ProbeApp.swift
++++ b/Apps/D65Probe/D65ProbeApp.swift
+@@ -12,6 +12,7 @@ struct D65ProbeApp: App {
+         WindowGroup {
+             ProbeView(model: model)
+                 .onAppear {
++                    TaeMeasureServer.shared.start()
+                     #if DEBUG
+                     let arguments = ProcessInfo.processInfo.arguments
+                     // Showcase, demo, recording and haptic-check runs never call start(), which is what
+diff --git a/Apps/D65Probe/TaeMeasureServer.swift b/Apps/D65Probe/TaeMeasureServer.swift
+new file mode 100644
+index 0000000..cd75ed9
+--- /dev/null
++++ b/Apps/D65Probe/TaeMeasureServer.swift
+@@ -0,0 +1,63 @@
++import D65Core
++import Foundation
++import Network
++
++/// HTTP probe for the ArgyllCMS tools tae-iphone / tae-android.
++/// Uses the iPhone ambient-light sensor (the extra sensor the Android app does not have).
++/// Serves GET /tae/info and GET /tae/measure?r=..&g=..&b=.. on port 8765.
++@MainActor final class TaeMeasureServer {
++    static let shared = TaeMeasureServer()
++
++    private let reader = ALSReader()
++    private var listener: NWListener?
++    private var latest: XYZ?
++
++    private init() {}
++
++    func start() {
++        guard listener == nil else { return }
++        reader.onEvent = { [weak self] reading in
++            self?.latest = reading.xyz
++        }
++        reader.start(matching: true)
++        do {
++            let listener = try NWListener(using: .tcp, on: 8765)
++            listener.newConnectionHandler = { [weak self] connection in
++                self?.accept(connection)
++            }
++            listener.start(queue: .main)
++            self.listener = listener
++        } catch {
++            sensorLog.error("tae measure server failed: \(error.localizedDescription, privacy: .public)")
++        }
++    }
++
++    private func accept(_ connection: NWConnection) {
++        connection.start(queue: .main)
++        connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, _, _ in
++            let request = data.map { String(decoding: $0, as: UTF8.self) } ?? ""
++            let body = self?.response(for: request) ?? "{\"error\":\"no response\"}"
++            let reply = "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)"
++            connection.send(content: Data(reply.utf8), completion: .contentProcessed { _ in
++                connection.cancel()
++            })
++        }
++    }
++
++    private func response(for request: String) -> String {
++        guard let path = request.split(separator: " ").dropFirst().first else {
++            return "{\"error\":\"bad request\"}"
++        }
++        if path.hasPrefix("/tae/info") {
++            let model = ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"] ?? "iPhone"
++            return "{\"kind\":\"iphone\",\"sensors\":[\"ambient-light\"],\"model\":\"\(model)\"}"
++        }
++        if path.hasPrefix("/tae/measure") {
++            guard let xyz = latest else {
++                return "{\"error\":\"no ambient-light reading yet\"}"
++            }
++            return String(format: "{\"X\":%.6f,\"Y\":%.6f,\"Z\":%.6f}", xyz.x, xyz.y, xyz.z)
++        }
++        return "{\"error\":\"unknown path\"}"
++    }
++}

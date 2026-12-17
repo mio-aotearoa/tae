@@ -4,14 +4,16 @@
 other tools are built from pinned sources and patched into the profiles as separate
 commands. There is no `tae` command.
 
-- `tae-cli`: command line tools (`dispcal`, `dispread`, `colprof`, `d65`, `softcal-cli`,
-  DisplayCAL CLI helpers).
+- `tae-cli`: command line tools (`dispcal`, `dispread`, `colprof`, `tae-iphone`,
+  `tae-android`, `d65`, `softcal-cli`, DisplayCAL CLI helpers).
 - `tae-gui`: graphical tools (`displaycal`, `openvpcal`).
 
 | Command(s) | Tool | Language | Upstream |
 | --- | --- | --- | --- |
 | `dispcal`, `dispread`, `colprof`, `dispwin`, ... | **ArgyllCMS** (base) | C | `argyllcms.com` |
 | `displaycal` | **DisplayCAL** on top of ArgyllCMS | Python | `displaycal.net` |
+| `tae-iphone` | New Argyll measure tool: generic modern iPhone (ambient-light sensor) | C / Swift | patched ArgyllCMS + `Tinnci/d65` D65Probe |
+| `tae-android` | New Argyll measure tool: generic modern Android (camera only) | C / C# | patched ArgyllCMS + `alexandrewillame/soft-color-calibrator` SoftCal.Phone |
 | `d65` | White-point gains measured with a phone | Swift | `Tinnci/d65` |
 | `softcal-cli` | Soft Color Calibrator CLI (colour error, white match, gains) | C# / .NET 10 | `alexandrewillame/soft-color-calibrator` |
 | `openvpcal` | OpenVPCal LED wall / in-camera VFX calibration | Python | `Netflix/OpenVPCal` |
@@ -23,6 +25,13 @@ applied at build time.
 
 - `patches/argyll-zlib-unistd.patch` fixes the bundled zlib in ArgyllCMS 3.5.0 so it
   builds on current Linux (zlib included `<unistd.h>` only on macOS).
+- `patches/argyll-tae-measure.patch` adds the two new Argyll measure tools `tae-iphone`
+  and `tae-android`. They ask the phone app over HTTP for XYZ measurements and write an
+  Argyll `.ti3` file.
+- `patches/softcal-android-tae.patch` adds `src/SoftCal.Phone/TaeMeasure.cs` (HTTP server
+  on port 8766, camera only) to SoftCal Camera.
+- `patches/d65-ios-tae.patch` adds `Apps/D65Probe/TaeMeasureServer.swift` (HTTP server on
+  port 8765, ambient-light sensor) to D65Probe.
 - `patches/softcal-cli.patch` adds `src/SoftCal.Cli` to soft-color-calibrator. It uses
   only `SoftCal.Core`, so it builds and runs on Linux, macOS and Windows with .NET 10.
   Commands:
@@ -38,6 +47,8 @@ nix build .#tae-cli        # CLI tools
 nix build .#tae-gui        # GUI tools
 ls result/bin              # no "tae" binary
 ./result/bin/dispcal -?    # from tae-cli
+./result/bin/tae-iphone --host <phone-ip> --patches "255,255,255" --out white.ti3
+./result/bin/tae-android --host <phone-ip> --patches "255,255,255" --out white.ti3
 ./result/bin/d65 selftest
 ./result/bin/softcal-cli selftest
 ./result/bin/displaycal --help   # from tae-gui

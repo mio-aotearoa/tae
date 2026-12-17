@@ -1,0 +1,321 @@
+diff --git a/spectro/Jamfile b/spectro/Jamfile
+index d4788ff..730e054 100755
+--- a/spectro/Jamfile
++++ b/spectro/Jamfile
+@@ -51,7 +51,8 @@ if $(UNIX) {
+ #Products
+ Libraries = libinsttypes libdisptechs libinst libdisp libconv libinstapp ;
+ Executables = dispwin synthcal dispread dispcal fakeread synthread
+-              chartread spotread illumread ccxxmake average oeminst ;
++              chartread spotread illumread ccxxmake average oeminst
++              tae-iphone tae-android ;
+ Headers = inst.h ;
+ Samples = SOtele.sp linear.cal strange.cal ccxx.ti1 ;
+ 
+@@ -195,6 +196,10 @@ Main chartread : chartread.c ../target/alphix.c : : : ../target : : ;
+ # Illuminant measurement
+ Main illumread : illumread.c : : : ../target : : ;
+ 
++# tae phone measurement tools: iPhone (ambient-light sensor) and Android (camera)
++Main tae-iphone : taemeasure.c ;
++Main tae-android : taemeasure.c ;
++
+ # Printed target spot reader utility
+ Main spotread : spotread.c : : : : : ;
+ 
+diff --git a/spectro/taemeasure.c b/spectro/taemeasure.c
+new file mode 100644
+index 0000000..3c364c9
+--- /dev/null
++++ b/spectro/taemeasure.c
+@@ -0,0 +1,290 @@
++/*
++ * tae measure tools for ArgyllCMS.
++ *
++ * tae-iphone  reads measurements from the D65Probe iPhone app (ambient-light sensor).
++ * tae-android reads measurements from the SoftCal Camera Android app (camera only).
++ *
++ * Both apps serve HTTP on the local network:
++ *   GET /tae/info
++ *     {"kind":"iphone"|"android","sensors":[...],"model":"..."}
++ *   GET /tae/measure?r=<0-255>&g=<0-255>&b=<0-255>
++ *     {"X":<cd/m2 or relative>, "Y":..., "Z":...}
++ *
++ * The tool writes an Argyll .ti3 file (CGATS) with the patch colours and XYZ values.
++ */
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <ctype.h>
++#include <errno.h>
++#include <time.h>
++
++#ifdef _WIN32
++#include <winsock2.h>
++#include <ws2tcpip.h>
++typedef SOCKET tae_socket;
++#define tae_close closesocket
++#else
++#include <unistd.h>
++#include <sys/types.h>
++#include <sys/socket.h>
++#include <netdb.h>
++#include <netinet/in.h>
++#include <arpa/inet.h>
++typedef int tae_socket;
++#define tae_close close
++#define INVALID_SOCKET (-1)
++#endif
++
++#define TAE_DEFAULT_PORT 8765
++#define TAE_MAX_PATCHES 1024
++
++typedef struct {
++    int r, g, b;
++    double X, Y, Z;
++} tae_patch;
++
++static const char *prog = "tae-measure";
++
++static void usage(void) {
++    fprintf(stderr,
++        "usage: %s --host <address> [--port <n>] [--patches \"r,g,b;r,g,b;...\"] [--out <file.ti3>] [--timeout <sec>]\n"
++        "  Reads display measurements from the phone app and writes an Argyll .ti3 file.\n"
++        "  Default patch: 255,255,255 (white).\n", prog);
++}
++
++static int connect_phone(const char *host, const char *port, int timeout) {
++    struct addrinfo hints, *res = NULL, *ai = NULL;
++    int fd = -1;
++    memset(&hints, 0, sizeof(hints));
++    hints.ai_family = AF_UNSPEC;
++    hints.ai_socktype = SOCK_STREAM;
++    if (getaddrinfo(host, port, &hints, &res) != 0) {
++        return -1;
++    }
++#ifdef _WIN32
++    WSADATA wsa;
++    WSAStartup(MAKEWORD(2, 2), &wsa);
++#endif
++    for (ai = res; ai; ai = ai->ai_next) {
++        fd = (int)socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
++        if (fd == INVALID_SOCKET) continue;
++        if (timeout > 0) {
++            (void)timeout;
++        }
++        if (connect((tae_socket)fd, ai->ai_addr, ai->ai_addrlen) == 0) {
++            break;
++        }
++        tae_close((tae_socket)fd);
++        fd = -1;
++    }
++    freeaddrinfo(res);
++    return fd;
++}
++
++/* Send an HTTP/1.0 GET and return a malloc'd response body (NUL terminated). */
++static char *http_get(const char *host, const char *port, const char *path, int timeout) {
++    int fd = connect_phone(host, port, timeout);
++    char req[1024];
++    size_t cap = 4096, len = 0;
++    char *buf;
++    char *body;
++    int n;
++    if (fd < 0) return NULL;
++    n = snprintf(req, sizeof(req),
++                 "GET %s HTTP/1.0\r\nHost: %s:%s\r\nConnection: close\r\n\r\n",
++                 path, host, port);
++    if (n <= 0 || send((tae_socket)fd, req, (size_t)n, 0) != n) {
++        tae_close((tae_socket)fd);
++        return NULL;
++    }
++    buf = (char *)malloc(cap);
++    if (!buf) {
++        tae_close((tae_socket)fd);
++        return NULL;
++    }
++    while ((n = recv((tae_socket)fd, buf + len, (int)(cap - len - 1), 0)) > 0) {
++        len += (size_t)n;
++        if (len + 1 >= cap) {
++            char *nb;
++            cap *= 2;
++            nb = (char *)realloc(buf, cap);
++            if (!nb) {
++                free(buf);
++                tae_close((tae_socket)fd);
++                return NULL;
++            }
++            buf = nb;
++        }
++    }
++    tae_close((tae_socket)fd);
++    buf[len] = '\0';
++    body = strstr(buf, "\r\n\r\n");
++    if (body) {
++        body += 4;
++        memmove(buf, body, strlen(body) + 1);
++    }
++    return buf;
++}
++
++static double json_number(const char *json, const char *key, int *ok) {
++    char pattern[64];
++    const char *p;
++    char *end = NULL;
++    double value;
++    *ok = 0;
++    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
++    p = strstr(json, pattern);
++    if (!p) return 0.0;
++    p += strlen(pattern);
++    while (*p && (isspace((unsigned char)*p) || *p == ':')) p++;
++    value = strtod(p, &end);
++    if (end == p) return 0.0;
++    *ok = 1;
++    return value;
++}
++
++static int parse_patches(const char *text, tae_patch *patches, int max) {
++    int count = 0;
++    const char *p = text;
++    while (*p) {
++        int r, g, b, consumed = 0;
++        while (*p && (isspace((unsigned char)*p) || *p == ';')) p++;
++        if (!*p) break;
++        if (sscanf(p, "%d,%d,%d%n", &r, &g, &b, &consumed) != 3) return -1;
++        if (count >= max) return -1;
++        if (r < 0 || r > 255 || g < 0 || g > 255 || b < 0 || b > 255) return -1;
++        patches[count].r = r;
++        patches[count].g = g;
++        patches[count].b = b;
++        count++;
++        p += consumed;
++        while (*p && isspace((unsigned char)*p)) p++;
++        if (*p && *p != ';') return -1;
++    }
++    return count;
++}
++
++int main(int argc, char **argv) {
++    const char *kind = "android";
++    const char *base;
++    const char *host = NULL;
++    const char *port_str = "8765";
++    const char *out = NULL;
++    const char *patches_text = "255,255,255";
++    int timeout = 10;
++    tae_patch patches[TAE_MAX_PATCHES];
++    int np, i;
++    char info_path[] = "/tae/info";
++    char *info;
++    int ok = 0;
++    FILE *fp;
++    time_t now;
++
++    base = strrchr(argv[0], '/');
++    base = base ? base + 1 : argv[0];
++    prog = base;
++    if (strstr(base, "iphone")) kind = "iphone";
++    else if (strstr(base, "android")) kind = "android";
++
++    for (i = 1; i < argc; i++) {
++        if (!strcmp(argv[i], "--host") && i + 1 < argc) host = argv[++i];
++        else if (!strcmp(argv[i], "--port") && i + 1 < argc) port_str = argv[++i];
++        else if (!strcmp(argv[i], "--patches") && i + 1 < argc) patches_text = argv[++i];
++        else if (!strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
++        else if (!strcmp(argv[i], "--timeout") && i + 1 < argc) timeout = atoi(argv[++i]);
++        else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { usage(); return 0; }
++        else { fprintf(stderr, "%s: unknown argument: %s\n", prog, argv[i]); usage(); return 2; }
++    }
++    if (!host) { usage(); return 2; }
++
++    np = parse_patches(patches_text, patches, TAE_MAX_PATCHES);
++    if (np <= 0) {
++        fprintf(stderr, "%s: --patches must be \"r,g,b;r,g,b;...\" with values 0..255\n", prog);
++        return 2;
++    }
++
++    info = http_get(host, port_str, info_path, timeout);
++    if (!info) {
++        fprintf(stderr, "%s: cannot reach %s:%s\n", prog, host, port_str);
++        return 1;
++    }
++    if (!strstr(info, "\"kind\"")) {
++        fprintf(stderr, "%s: unexpected answer from /tae/info: %s\n", prog, info);
++        free(info);
++        return 1;
++    }
++    if (!strstr(info, kind)) {
++        fprintf(stderr, "%s: the phone at %s:%s is not a tae-%s probe: %s\n", prog, host, port_str, kind, info);
++        free(info);
++        return 1;
++    }
++    free(info);
++
++    for (i = 0; i < np; i++) {
++        char path[256];
++        char *reply;
++        snprintf(path, sizeof(path), "/tae/measure?r=%d&g=%d&b=%d",
++                 patches[i].r, patches[i].g, patches[i].b);
++        reply = http_get(host, port_str, path, timeout);
++        if (!reply) {
++            fprintf(stderr, "%s: measurement %d failed (%s:%s)\n", prog, i + 1, host, port_str);
++            return 1;
++        }
++        patches[i].X = json_number(reply, "X", &ok);
++        if (!ok) patches[i].X = json_number(reply, "x", &ok);
++        if (!ok) {
++            fprintf(stderr, "%s: no X in reply: %s\n", prog, reply);
++            free(reply);
++            return 1;
++        }
++        patches[i].Y = json_number(reply, "Y", &ok);
++        if (!ok) patches[i].Y = json_number(reply, "y", &ok);
++        patches[i].Z = json_number(reply, "Z", &ok);
++        if (!ok) patches[i].Z = json_number(reply, "z", &ok);
++        if (!ok) {
++            fprintf(stderr, "%s: no Y/Z in reply: %s\n", prog, reply);
++            free(reply);
++            return 1;
++        }
++        free(reply);
++    }
++
++    if (out) {
++        fp = fopen(out, "w");
++        if (!fp) {
++            fprintf(stderr, "%s: cannot write %s: %s\n", prog, out, strerror(errno));
++            return 1;
++        }
++    } else {
++        fp = stdout;
++    }
++
++    now = time(NULL);
++    fprintf(fp, "CTI3\n\n");
++    fprintf(fp, "DESCRIPTOR \"%s display measurement\"\n", prog);
++    fprintf(fp, "ORIGINATOR \"%s\"\n", prog);
++    {
++        char stamp[64];
++        strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", localtime(&now));
++        fprintf(fp, "CREATED \"%s\"\n", stamp);
++    }
++    fprintf(fp, "DEVICE_CLASS \"DISPLAY\"\n");
++    fprintf(fp, "COLOR_REP \"RGB_XYZ\"\n\n");
++    fprintf(fp, "BEGIN_DATA_FORMAT\n");
++    fprintf(fp, "SAMPLE_ID RGB_R RGB_G RGB_B XYZ_X XYZ_Y XYZ_Z\n");
++    fprintf(fp, "END_DATA_FORMAT\n\n");
++    fprintf(fp, "BEGIN_DATA\n");
++    for (i = 0; i < np; i++) {
++        fprintf(fp, "%d %d %d %d %.6f %.6f %.6f\n", i + 1,
++                patches[i].r, patches[i].g, patches[i].b,
++                patches[i].X, patches[i].Y, patches[i].Z);
++    }
++    fprintf(fp, "END_DATA\n");
++    if (out) fclose(fp);
++
++    fprintf(stderr, "%s: %d patch%s measured, %s\n", prog, np, np == 1 ? "" : "es",
++            out ? out : "written to stdout");
++    return 0;
++}

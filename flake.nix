@@ -61,7 +61,10 @@
           softcalPatched = pkgs.applyPatches {
             name = "soft-color-calibrator-tae";
             src = soft-color-calibrator;
-            patches = [ ./patches/softcal-cli.patch ];
+            patches = [
+              ./patches/softcal-cli.patch
+              ./patches/softcal-android-tae.patch
+            ];
           };
 
           softcal-cli = pkgs.buildDotnetModule {
@@ -99,7 +102,10 @@
               pkgs.argyllcms.overrideAttrs (old: {
                 version = "3.5.0";
                 src = argyllSrc;
-                patches = (old.patches or [ ]) ++ [ ./patches/argyll-zlib-unistd.patch ];
+                patches = (old.patches or [ ]) ++ [
+                  ./patches/argyll-zlib-unistd.patch
+                  ./patches/argyll-tae-measure.patch
+                ];
               });
 
           # DisplayCAL (Python 3 branch, 3.9.19) plus its ArgyllCMS measurement engine.
@@ -120,7 +126,11 @@
             d65 = pkgs.stdenvNoCC.mkDerivation {
               pname = "d65";
               version = "0.1.0";
-              src = d65;
+              src = pkgs.applyPatches {
+                name = "d65-tae";
+                src = d65;
+                patches = [ ./patches/d65-ios-tae.patch ];
+              };
               dontShrinkRpath = true;
               nativeBuildInputs = [
                 pkgs.swift
