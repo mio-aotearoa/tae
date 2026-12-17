@@ -12,13 +12,26 @@ index a9943ef..c6a5147 100644
                      // Showcase, demo, recording and haptic-check runs never call start(), which is what
 diff --git a/Apps/D65Probe/TaeMeasureServer.swift b/Apps/D65Probe/TaeMeasureServer.swift
 new file mode 100644
-index 0000000..cd75ed9
+index 0000000..1111111
 --- /dev/null
 +++ b/Apps/D65Probe/TaeMeasureServer.swift
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,84 @@
 +import D65Core
 +import Foundation
 +import Network
++
++#if targetEnvironment(simulator)
++
++/// The simulator has no ambient-light sensor, so the tae probe server is off there.
++@MainActor final class TaeMeasureServer {
++    static let shared = TaeMeasureServer()
++
++    private init() {}
++
++    func start() {}
++}
++
++#else
 +
 +/// HTTP probe for the ArgyllCMS tools tae-iphone / tae-android.
 +/// Uses the iPhone ambient-light sensor (the extra sensor the Android app does not have).
@@ -41,7 +54,7 @@ index 0000000..cd75ed9
 +        do {
 +            let listener = try NWListener(using: .tcp, on: 8765)
 +            listener.newConnectionHandler = { [weak self] connection in
-+                self?.accept(connection)
++                Task { @MainActor in self?.accept(connection) }
 +            }
 +            listener.start(queue: .main)
 +            self.listener = listener
@@ -53,12 +66,18 @@ index 0000000..cd75ed9
 +    private func accept(_ connection: NWConnection) {
 +        connection.start(queue: .main)
 +        connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, _, _ in
-+            let request = data.map { String(decoding: $0, as: UTF8.self) } ?? ""
-+            let body = self?.response(for: request) ?? "{\"error\":\"no response\"}"
-+            let reply = "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)"
-+            connection.send(content: Data(reply.utf8), completion: .contentProcessed { _ in
-+                connection.cancel()
-+            })
++            Task { @MainActor in
++                guard let self else {
++                    connection.cancel()
++                    return
++                }
++                let request = data.map { String(decoding: $0, as: UTF8.self) } ?? ""
++                let body = self.response(for: request)
++                let reply = "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)"
++                connection.send(content: Data(reply.utf8), completion: .contentProcessed { _ in
++                    connection.cancel()
++                })
++            }
 +        }
 +    }
 +
@@ -79,3 +98,5 @@ index 0000000..cd75ed9
 +        return "{\"error\":\"unknown path\"}"
 +    }
 +}
++
++#endif

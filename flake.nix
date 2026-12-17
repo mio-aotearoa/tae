@@ -95,18 +95,14 @@
             unzip -q ${argyll} -d unpack
             cp -a unpack/Argyll_V3.5.0/. "$out"
           '';
-          argyllcms =
-            if pkgs.argyllcms.version == "3.5.0" then
-              pkgs.argyllcms
-            else
-              pkgs.argyllcms.overrideAttrs (old: {
-                version = "3.5.0";
-                src = argyllSrc;
-                patches = (old.patches or [ ]) ++ [
-                  ./patches/argyll-zlib-unistd.patch
-                  ./patches/argyll-tae-measure.patch
-                ];
-              });
+          argyllcms = pkgs.argyllcms.overrideAttrs (old: {
+            version = "3.5.0";
+            src = argyllSrc;
+            patches = (old.patches or [ ]) ++ [
+              ./patches/argyll-zlib-unistd.patch
+              ./patches/argyll-tae-measure.patch
+            ];
+          });
 
           # DisplayCAL (Python 3 branch, 3.9.19) plus its ArgyllCMS measurement engine.
           displaycalTae = pkgs.symlinkJoin {

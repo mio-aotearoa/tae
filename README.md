@@ -27,11 +27,13 @@ applied at build time.
   builds on current Linux (zlib included `<unistd.h>` only on macOS).
 - `patches/argyll-tae-measure.patch` adds the two new Argyll measure tools `tae-iphone`
   and `tae-android`. They ask the phone app over HTTP for XYZ measurements and write an
-  Argyll `.ti3` file.
+  Argyll `.ti3` file. Default phone port is 8765 for `tae-iphone` and 8766 for
+  `tae-android`; use `--port` to override it.
 - `patches/softcal-android-tae.patch` adds `src/SoftCal.Phone/TaeMeasure.cs` (HTTP server
   on port 8766, camera only) to SoftCal Camera.
 - `patches/d65-ios-tae.patch` adds `Apps/D65Probe/TaeMeasureServer.swift` (HTTP server on
-  port 8765, ambient-light sensor) to D65Probe.
+  port 8765, ambient-light sensor) to D65Probe. It is disabled in the simulator build,
+  which has no ambient-light sensor.
 - `patches/softcal-cli.patch` adds `src/SoftCal.Cli` to soft-color-calibrator. It uses
   only `SoftCal.Core`, so it builds and runs on Linux, macOS and Windows with .NET 10.
   Commands:
@@ -79,4 +81,17 @@ Notes:
   Python 2.6–2.7 only and cannot run on current Python. The flake therefore uses the
   maintained Python 3 DisplayCAL (3.9.19) from nixpkgs, same project.
 - The `argyll` input is `Argyll_V3.5.0_src.zip`; the flake builds ArgyllCMS 3.5.0 from
-  it with nixpkgs' recipe and the zlib patch.
+  it with nixpkgs' normal C toolchain (stdenv) and the patches above.
+- The Android SoftCal Camera app was built on Linux with the .NET 10 Android workload,
+  JDK 17 and the Android SDK (platform 36, build-tools 36.0.0) from nixpkgs. The signed
+  debug APK is `SoftCalCamera.apk`. Build steps:
+  - Install the workload with `dotnet workload install android --skip-manifest-update`
+    in a writable .NET 10 SDK copy.
+  - Build `src/SoftCal.Phone/SoftCal.Phone.csproj` in Release with
+    `-p:AndroidSdkDirectory=<sdk>/libexec/android-sdk`, `-p:JavaSdkDirectory=<jdk17>/lib/openjdk`,
+    `-p:AndroidPackageFormats=apk` and `-p:UseDefaultPublishRuntimeIdentifier=false`
+    (the last flag avoids a Linux host runtime pack restore).
+  - Set `USERPROFILE` to a writable directory. The upstream project stores intermediate
+    files under `$(USERPROFILE)\Android\build\SoftCal.Phone`.
+  - If the Android SDK binutils scripts fail on NixOS, change their `#!/bin/bash` shebang
+    to `#!/usr/bin/env bash`.
