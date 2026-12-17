@@ -1,38 +1,446 @@
 diff --git a/src/SoftCal.Phone/MainActivity.cs b/src/SoftCal.Phone/MainActivity.cs
-index 4b31243..a1f5a11 100644
+index 4b31243..926a239 100644
 --- a/src/SoftCal.Phone/MainActivity.cs
 +++ b/src/SoftCal.Phone/MainActivity.cs
-@@ -45,6 +45,7 @@ public sealed class MainActivity : Activity
+@@ -41,16 +41,27 @@ public sealed class MainActivity : Activity
+     private static readonly Color Bright = Color.Rgb(240, 243, 247);
+     private static readonly Color Good = Color.Rgb(110, 210, 140);
+     private static readonly Color Warn = Color.Rgb(240, 190, 90);
++    private static readonly Color RefColor = Color.Rgb(90, 210, 244);
+ 
      private readonly CancellationTokenSource _serving = new();
      private PhoneCamera? _camera;
      private PhoneServer? _server;
 +    private TaeMeasureServer? _tae;
++    private IDisposable? _previewHold;
++    private CancellationTokenSource? _liveCompare;
      private Network? _network;
      private Advertiser? _advertiser;
      private TurnWatcher? _turns;
-@@ -104,6 +105,7 @@ public sealed class MainActivity : Activity
+     private Handler? _ui;
+     private ISurfaceHolder? _holder;
+     private MeasuredOverlay _overlay = null!;
++    private Button _modeButton = null!;
++    private Button _layoutButton = null!;
++    private Button _previewButton = null!;
++    private Button _primaryButton = null!;
++    private Button _secondaryButton = null!;
++    private Button _unlockButton = null!;
++    private TextView _taeStatus = null!;
+     private TextView _sending = null!;
+     private TextView _code = null!;
+     private TextView _status = null!;
+@@ -102,8 +113,11 @@ public sealed class MainActivity : Activity
+     protected override void OnDestroy()
+     {
          _serving.Cancel();
++        StopLiveCompare();
++        StopPreviewHold();
          _advertiser?.Unregister();
          _server?.Dispose();
 +        _tae?.Dispose();
          _turns?.Disable();
          _camera?.Dispose();
          _network?.Dispose();
-@@ -148,6 +150,8 @@ public sealed class MainActivity : Activity
+@@ -148,6 +162,10 @@ public sealed class MainActivity : Activity
              var server = _server = new PhoneServer(camera, new PhoneDescription(Build.Manufacturer ?? string.Empty, Build.Model ?? string.Empty, "SoftCal Camera " + version));
              server.StatusChanged += (_, status) => RunOnUiThread(() => Show(status));
              _ = Task.Run(() => server.RunAsync(_serving.Token));
 +            var tae = _tae = new TaeMeasureServer(camera);
++            tae.StatusChanged += (_, text) => RunOnUiThread(() => ShowTaeStatus(text));
 +            _ = Task.Run(() => tae.RunAsync(_serving.Token));
++            UpdateTaeButtons();
              _advertiser = new Advertiser(this);
              _advertiser.Failed += (_, line) => RunOnUiThread(() => ShowProblem(line));
              _advertiser.Register(PhoneName(), server.Port);
+@@ -202,7 +220,7 @@ public sealed class MainActivity : Activity
+         var addresses = _network.LocalAddresses();
+         _address.Text = addresses.Count == 0
+             ? "Not on Wi-Fi: connect the phone to the same network as the PC."
+-            : string.Create(CultureInfo.InvariantCulture, $"This phone: {string.Join(", ", addresses)}  ·  port {server.Port}");
++            : string.Create(CultureInfo.InvariantCulture, $"This phone: {string.Join(", ", addresses)}  ·  SoftCal {server.Port}  ·  tae HTTP {TaeMeasureServer.Port}");
+         _address.SetTextColor(addresses.Count == 0 ? Warn : Dim);
+ 
+         var now = (Frames: _camera?.FramesSeen ?? 0, Statistics: server.FramesSent, Pictures: server.PicturesSent, At: SystemClock.ElapsedRealtime());
+@@ -352,10 +370,12 @@ public sealed class MainActivity : Activity
+         var surface = new SurfaceView(this);
+         surface.Holder!.AddCallback(new PreviewCallbacks(this));
+         preview.AddView(surface, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent));
+-        _overlay = new MeasuredOverlay(this, () => _camera);
++        _overlay = new MeasuredOverlay(this, () => _camera, () => _tae);
+         preview.AddView(_overlay, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent));
+         page.AddView(preview);
+         page.AddView(Gap(8));
++        page.AddView(BuildTaeControls());
++        page.AddView(Gap(10));
+         _sending = Label("Sending nothing: SoftCal is not connected.", 15, Dim);
+         page.AddView(_sending);
+         page.AddView(Gap(18));
+@@ -396,13 +416,279 @@ public sealed class MainActivity : Activity
+         page.AddView(_problem);
+ 
+         // Edge to edge (Android 15 and later): the system bars' room is kept free around the page.
++        var scroll = new ScrollView(this);
++        scroll.AddView(page, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
+         var root = new FrameLayout(this);
+         root.SetBackgroundColor(Background);
+         root.SetFitsSystemWindows(true);
+-        root.AddView(page);
++        root.AddView(scroll, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent));
+         return root;
+     }
+ 
++    private View BuildTaeControls()
++    {
++        var box = new LinearLayout(this) { Orientation = Android.Widget.Orientation.Vertical };
++        box.AddView(Label("tae screen match (standalone or HTTP :8766)", 13, Dim));
++        box.AddView(Gap(4));
++
++        var row1 = new LinearLayout(this) { Orientation = Android.Widget.Orientation.Horizontal };
++        _modeButton = ActionButton("Case 1: Ref → Target", OnToggleMode);
++        _layoutButton = ActionButton("L|R", OnCycleLayout);
++        _previewButton = ActionButton("Preview", OnTogglePreview);
++        row1.AddView(_modeButton, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 2));
++        row1.AddView(_layoutButton, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1));
++        row1.AddView(_previewButton, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1));
++        box.AddView(row1);
++
++        var row2 = new LinearLayout(this) { Orientation = Android.Widget.Orientation.Horizontal };
++        _primaryButton = ActionButton("1. Lock Ref", OnPrimaryAction);
++        _secondaryButton = ActionButton("2. Live Target", OnSecondaryAction);
++        _unlockButton = ActionButton("Unlock", OnUnlockAction);
++        row2.AddView(_primaryButton, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1.4f));
++        row2.AddView(_secondaryButton, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1.4f));
++        row2.AddView(_unlockButton, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 0.9f));
++        box.AddView(row2);
++
++        _taeStatus = Label("Aim at white patches: Case 1 locks REF then compares TARGET; Case 2 views both screens at once.", 13, Bright);
++        _taeStatus.SetPadding(0, Dp(6), 0, 0);
++        box.AddView(_taeStatus);
++        UpdateTaeButtons();
++        return box;
++    }
++
++    private Button ActionButton(string text, EventHandler onClick)
++    {
++        var button = new Button(this) { Text = text };
++        button.SetAllCaps(false);
++        button.SetTextSize(ComplexUnitType.Sp, 12);
++        button.SetTextColor(Bright);
++        button.SetPadding(Dp(6), Dp(6), Dp(6), Dp(6));
++        button.Click += onClick;
++        return button;
++    }
++
++    private void UpdateTaeButtons()
++    {
++        var mode = _tae?.Mode ?? TaeCaptureMode.Sequential;
++        var layout = _tae?.Layout ?? TaeDualLayout.LeftRight;
++        var live = _liveCompare is not null;
++        var previewing = _previewHold is not null;
++
++        _modeButton.Text = mode == TaeCaptureMode.Sequential ? "Case 1: Ref → Target" : "Case 2: Ref + Target";
++        _layoutButton.Text = TaeMeasureServer.LayoutCode(layout).ToUpperInvariant();
++        _layoutButton.Visibility = mode == TaeCaptureMode.Simultaneous ? ViewStates.Visible : ViewStates.Gone;
++        _previewButton.Text = previewing ? "Stop View" : "Preview";
++
++        if (mode == TaeCaptureMode.Sequential)
++        {
++            _primaryButton.Text = "1. Lock Ref";
++            _secondaryButton.Text = live ? "Stop Live" : "2. Live Target";
++        }
++        else
++        {
++            _primaryButton.Text = live ? "Stop Live" : "Live Compare";
++            _secondaryButton.Text = "Re-lock";
++        }
++
++        _overlay?.Invalidate();
++    }
++
++    private void ShowTaeStatus(string text)
++    {
++        _taeStatus.Text = text;
++        UpdateTaeButtons();
++    }
++
++    private void OnToggleMode(object? sender, EventArgs e)
++    {
++        if (_tae is not { } tae)
++        {
++            return;
++        }
++
++        StopLiveCompare();
++        var next = tae.Mode == TaeCaptureMode.Sequential ? TaeCaptureMode.Simultaneous : TaeCaptureMode.Sequential;
++        tae.SetMode(next);
++        ShowTaeStatus(next == TaeCaptureMode.Sequential
++            ? "Case 1: place phone on REF screen, tap 1. Lock Ref, then move to TARGET screen."
++            : $"Case 2 ({TaeMeasureServer.LayoutLabel(tae.Layout)}): frame BOTH screens inside REF & TARGET boxes, then tap Live Compare.");
++    }
++
++    private void OnCycleLayout(object? sender, EventArgs e)
++    {
++        if (_tae is not { } tae)
++        {
++            return;
++        }
++
++        var next = tae.CycleLayout();
++        ShowTaeStatus($"Case 2 layout: {TaeMeasureServer.LayoutLabel(next)}");
++    }
++
++    private void OnTogglePreview(object? sender, EventArgs e)
++    {
++        if (_camera is not { } camera || _tae is not { } tae)
++        {
++            return;
++        }
++
++        if (_previewHold is not null)
++        {
++            StopPreviewHold();
++            tae.SetShowGuides(tae.IsLocked);
++            UpdateTaeButtons();
++            return;
++        }
++
++        tae.SetShowGuides(true);
++        _previewHold = camera.StartStream(TaeMeasureServer.CenterRegion, _ => { });
++        ShowTaeStatus(tae.Mode == TaeCaptureMode.Sequential
++            ? "Preview on — center the screen inside the box, then tap 1. Lock Ref."
++            : $"Preview on — place REF and TARGET screens inside their boxes ({TaeMeasureServer.LayoutLabel(tae.Layout)}).");
++    }
++
++    private void StopPreviewHold()
++    {
++        _previewHold?.Dispose();
++        _previewHold = null;
++    }
++
++    private void StopLiveCompare()
++    {
++        _liveCompare?.Cancel();
++        _liveCompare?.Dispose();
++        _liveCompare = null;
++    }
++
++    private void OnPrimaryAction(object? sender, EventArgs e)
++    {
++        if (_tae is not { } tae)
++        {
++            return;
++        }
++
++        if (tae.Mode == TaeCaptureMode.Sequential)
++        {
++            StopLiveCompare();
++            StopPreviewHold();
++            ShowTaeStatus("Locking camera on reference screen…");
++            _ = Task.Run(async () =>
++            {
++                try
++                {
++                    await tae.LockAndCaptureReferenceAsync(_serving.Token);
++                }
++                catch (Exception ex) when (ex is not System.OperationCanceledException)
++                {
++                    RunOnUiThread(() => ShowTaeStatus("Error: " + ex.Message));
++                }
++            });
++            return;
++        }
++
++        if (_liveCompare is not null)
++        {
++            StopLiveCompare();
++            ShowTaeStatus("Live compare paused (camera still locked; tap Unlock when finished).");
++            return;
++        }
++
++        StartLiveLoop(simultaneous: true, forceRelockFirst: !tae.IsLocked);
++    }
++
++    private void OnSecondaryAction(object? sender, EventArgs e)
++    {
++        if (_tae is not { } tae)
++        {
++            return;
++        }
++
++        if (tae.Mode == TaeCaptureMode.Sequential)
++        {
++            if (_liveCompare is not null)
++            {
++                StopLiveCompare();
++                ShowTaeStatus("Live target paused (camera still locked).");
++                return;
++            }
++
++            StartLiveLoop(simultaneous: false, forceRelockFirst: false);
++            return;
++        }
++
++        StopLiveCompare();
++        StartLiveLoop(simultaneous: true, forceRelockFirst: true);
++    }
++
++    private void StartLiveLoop(bool simultaneous, bool forceRelockFirst)
++    {
++        if (_tae is not { } tae)
++        {
++            return;
++        }
++
++        StopLiveCompare();
++        StopPreviewHold();
++        var cts = CancellationTokenSource.CreateLinkedTokenSource(_serving.Token);
++        _liveCompare = cts;
++        ShowTaeStatus(simultaneous ? "Locking camera on both screens…" : "Measuring target screen…");
++        _ = Task.Run(async () =>
++        {
++            var first = true;
++            try
++            {
++                while (!cts.Token.IsCancellationRequested)
++                {
++                    if (simultaneous)
++                    {
++                        await tae.CompareBothSimultaneousAsync(first && forceRelockFirst, cts.Token);
++                    }
++                    else
++                    {
++                        await tae.CompareTargetSequentialAsync(cts.Token);
++                    }
++
++                    first = false;
++                    await Task.Delay(350, cts.Token);
++                }
++            }
++            catch (System.OperationCanceledException)
++            {
++            }
++            catch (Exception ex)
++            {
++                RunOnUiThread(() =>
++                {
++                    StopLiveCompare();
++                    ShowTaeStatus("Error: " + ex.Message);
++                });
++            }
++        });
++    }
++
++    private void OnUnlockAction(object? sender, EventArgs e)
++    {
++        StopLiveCompare();
++        StopPreviewHold();
++        if (_tae is not { } tae)
++        {
++            return;
++        }
++
++        tae.SetShowGuides(false);
++        _ = Task.Run(async () =>
++        {
++            try
++            {
++                await tae.UnlockAsync(_serving.Token);
++            }
++            catch (Exception ex) when (ex is not System.OperationCanceledException)
++            {
++                RunOnUiThread(() => ShowTaeStatus("Error: " + ex.Message));
++            }
++        });
++    }
++
+     private TextView Label(string text, float sp, Color color)
+     {
+         var label = new TextView(this) { Text = text };
+@@ -438,8 +724,8 @@ public sealed class MainActivity : Activity
+         }
+     }
+ 
+-    /// <summary>Outlines, over the preview, the area SoftCal measures while it measures.</summary>
+-    private sealed class MeasuredOverlay(Context context, Func<PhoneCamera?> camera) : View(context)
++    /// <summary>Outlines, over the preview, the area(s) measured (SoftCal single region, or tae Case 1 / Case 2 REF + TARGET).</summary>
++    private sealed class MeasuredOverlay(Context context, Func<PhoneCamera?> camera, Func<TaeMeasureServer?> tae) : View(context)
+     {
+         private readonly Paint _line = new() { Color = Warn, StrokeWidth = 3 * (context.Resources?.DisplayMetrics?.Density ?? 2) };
+         private readonly Paint _text = new() { Color = Warn, TextSize = TypedValue.ApplyDimension(ComplexUnitType.Sp, 13, context.Resources?.DisplayMetrics), AntiAlias = true };
+@@ -449,29 +735,60 @@ public sealed class MainActivity : Activity
+         protected override void OnDraw(Canvas canvas)
+         {
+             base.OnDraw(canvas);
+-            if (camera() is { IsOpen: false })
++            var phone = camera();
++            if (phone is { IsOpen: false })
+             {
+                 canvas.DrawText("Camera off", Width / 2f, (Height / 2f) - _off.TextSize, _off);
+-                canvas.DrawText("it starts when SoftCal needs it", Width / 2f, (Height / 2f) + (_off.TextSize * 0.6f), _off);
++                canvas.DrawText("tap Preview or connect PC", Width / 2f, (Height / 2f) + (_off.TextSize * 0.6f), _off);
++                return;
++            }
++
++            if (phone is null)
++            {
+                 return;
+             }
+ 
+-            if (camera() is not { Measured: { } measured } phone)
++            if (tae() is { OverlayState: { ShowGuides: true } overlay })
+             {
++                var rotation = (phone.SensorOrientation + phone.DeviceRotation) % 360;
++                if (overlay.Mode == TaeCaptureMode.Simultaneous)
++                {
++                    DrawRegion(canvas, phone, overlay.ReferenceRegion, rotation, RefColor, "REF");
++                    DrawRegion(canvas, phone, overlay.TargetRegion, rotation, overlay.Matched ? Good : Warn, overlay.Matched ? "TARGET ✓" : "TARGET");
++                }
++                else
++                {
++                    var color = overlay.Matched ? Good : overlay.HasReferenceSample ? Warn : RefColor;
++                    var label = overlay.HasReferenceSample ? (overlay.Matched ? "TARGET ✓" : "TARGET") : "REF";
++                    DrawRegion(canvas, phone, overlay.ReferenceRegion, rotation, color, label);
++                }
++
+                 return;
+             }
+ 
+-            // The region is given on the picture SoftCal sees (turned the way the phone stands); the preview is turned
++            if (phone.Measured is not { } measured)
++            {
++                return;
++            }
++
++            DrawRegion(canvas, phone, measured.Region, measured.Rotation, Warn, "measured");
++        }
++
++        private void DrawRegion(Canvas canvas, PhoneCamera phone, RegionSpec rawRegion, int rotation, Color color, string label)
++        {
++            // The region is given on the upright picture (turned the way the phone stands); the preview is turned
+             // by the sensor's mounting only.
+-            var region = Yuv420Statistics.Turn(measured.Region, measured.Rotation, phone.SensorOrientation);
++            var region = Yuv420Statistics.Turn(rawRegion, rotation, phone.SensorOrientation);
+             var (w, h) = (Width, Height);
+             var left = (float)((region.CenterX - (region.Width / 2)) * w);
+             var top = (float)((region.CenterY - (region.Height / 2)) * h);
+             var right = (float)((region.CenterX + (region.Width / 2)) * w);
+             var bottom = (float)((region.CenterY + (region.Height / 2)) * h);
++            _line.Color = color;
+             _line.SetStyle(Paint.Style.Stroke);
++            _text.Color = color;
+             canvas.DrawRect(left, top, right, bottom, _line);
+-            canvas.DrawText("measured", left, Math.Max(_text.TextSize, top - (_text.TextSize / 3)), _text);
++            canvas.DrawText(label, left, Math.Max(_text.TextSize, top - (_text.TextSize / 3)), _text);
+         }
+     }
+ 
 diff --git a/src/SoftCal.Phone/TaeMeasure.cs b/src/SoftCal.Phone/TaeMeasure.cs
 new file mode 100644
-index 0000000..4e8d21a
+index 0000000..1c75b3e
 --- /dev/null
 +++ b/src/SoftCal.Phone/TaeMeasure.cs
-@@ -0,0 +1,448 @@
+@@ -0,0 +1,1010 @@
 +using System.Globalization;
 +using System.Net;
 +using System.Net.Sockets;
@@ -42,19 +450,75 @@ index 0000000..4e8d21a
 +
 +namespace SoftCal.Phone;
 +
++internal enum TaeCaptureMode
++{
++    Sequential,
++    Simultaneous,
++}
++
++internal enum TaeDualLayout
++{
++    LeftRight,
++    RightLeft,
++    TopBottom,
++    BottomTop,
++}
++
++internal readonly record struct TaeOverlayState(
++    TaeCaptureMode Mode,
++    RegionSpec ReferenceRegion,
++    RegionSpec TargetRegion,
++    bool HasReferenceSample,
++    bool Locked,
++    bool Matched,
++    bool ShowGuides);
++
++internal readonly record struct TaeWhiteDiff(double Red, double Blue, double Size, string? Tint)
++{
++    public string Describe()
++    {
++        static string Part(double ratio, string name) =>
++            Math.Abs(ratio - 1.0) < 0.005
++                ? $"same {name}"
++                : string.Create(CultureInfo.InvariantCulture, $"{Math.Abs(ratio - 1.0) * 100:0}% {(ratio < 1.0 ? "less" : "more")} {name}");
++
++        var parts = $"{Part(Red, "red")}, {Part(Blue, "blue")}";
++        return Tint is { } tint ? $"{tint} ({parts})" : $"matched ({parts})";
++    }
++
++    public string OsdHint()
++    {
++        if (Size < 0.015)
++        {
++            return "White point matched.";
++        }
++
++        var r = Red < 0.985 ? "raise Red" : Red > 1.015 ? "lower Red" : null;
++        var b = Blue < 0.985 ? "raise Blue" : Blue > 1.015 ? "lower Blue" : null;
++        return (r, b) switch
++        {
++            ({ } ra, { } ba) => $"Try: {ra}, {ba} (relative to Green).",
++            ({ } ra, null) => $"Try: {ra} (relative to Green).",
++            (null, { } ba) => $"Try: {ba} (relative to Green).",
++            _ => "Adjust Red/Blue slightly.",
++        };
++    }
++}
++
 +/// <summary>
-+/// Small HTTP probe for the ArgyllCMS tool tae-android and softcal-cli.
++/// HTTP probe and on-phone controller for tae-android and softcal-cli.
 +/// Serves on port 8766 using the phone camera only:
 +///   GET /tae/info
-+///   GET /tae/lock[?kelvin=6500&amp;exposure=&lt;sec&gt;&amp;focus=&lt;diopters&gt;]
++///   GET /tae/lock[?kelvin=6500&amp;exposure=&lt;sec&gt;&amp;focus=&lt;diopters&gt;&amp;mode=sequential|simultaneous&amp;layout=lr|rl|tb|bt]
 +///   GET /tae/measure[?r=..&amp;g=..&amp;b=..&amp;frames=8&amp;autolock=1]
++///   GET /tae/measure-both[?frames=8&amp;autolock=1&amp;layout=lr|rl|tb|bt&amp;ref=cx,cy,w,h&amp;target=cx,cy,w,h]
 +///   GET /tae/unlock
-+/// Locking fixes exposure, white balance, focus, ISO and post-processing via PhoneCamera.PrepareAsync
-+/// so a reference screen and a target screen are measured under identical camera settings.
++/// Supports Case 1 (look at reference screen first, then target screen under identical locked settings)
++/// and Case 2 (look at reference and target screens simultaneously in the same camera frame).
 +/// </summary>
 +internal sealed class TaeMeasureServer : IDisposable
 +{
-+    private const int Port = 8766;
++    public const int Port = 8766;
 +    private const int DefaultWhiteBalanceKelvin = 6500;
 +    private const int DefaultMeasureFrames = 8;
 +    private const int WarmupFrames = 2;
@@ -63,6 +527,8 @@ index 0000000..4e8d21a
 +    private const double MaxGoodPeak = 220.0;
 +    private const double ClipThreshold = 0.001;
 +    private const double TypicalYuvSlope = 0.45;
++
++    public static readonly RegionSpec CenterRegion = new(0.5, 0.5, 0.5, 0.5, 1);
 +
 +    private readonly PhoneCamera _camera;
 +    private readonly TcpListener _listener = new(IPAddress.Any, Port);
@@ -76,10 +542,119 @@ index 0000000..4e8d21a
 +    private double _slopeG = TypicalYuvSlope;
 +    private double _slopeB = TypicalYuvSlope;
 +
++    private TaeCaptureMode _mode = TaeCaptureMode.Sequential;
++    private TaeDualLayout _layout = TaeDualLayout.LeftRight;
++    private RegionSpec? _customRef;
++    private RegionSpec? _customTarget;
++    private Sample? _storedReference;
++    private bool _lastMatched;
++    private bool _showGuides;
++
++    public event EventHandler<string>? StatusChanged;
++
 +    public TaeMeasureServer(PhoneCamera camera)
 +    {
 +        _camera = camera;
 +        _camera.ModeChanged += OnModeChanged;
++    }
++
++    public TaeCaptureMode Mode => _mode;
++
++    public TaeDualLayout Layout => _layout;
++
++    public bool IsLocked => _locked && _camera.IsOpen;
++
++    public bool HasReferenceSample => _storedReference is not null;
++
++    public TaeOverlayState OverlayState
++    {
++        get
++        {
++            var (refRegion, targetRegion) = ResolveRegions(_mode, _layout, _customRef, _customTarget);
++            return new TaeOverlayState(_mode, refRegion, targetRegion, _storedReference is not null, IsLocked, _lastMatched, _showGuides || IsLocked);
++        }
++    }
++
++    public void SetMode(TaeCaptureMode mode)
++    {
++        _mode = mode;
++        _customRef = null;
++        _customTarget = null;
++        _lastMatched = false;
++        _showGuides = true;
++    }
++
++    public TaeDualLayout CycleLayout()
++    {
++        _layout = _layout switch
++        {
++            TaeDualLayout.LeftRight => TaeDualLayout.RightLeft,
++            TaeDualLayout.RightLeft => TaeDualLayout.TopBottom,
++            TaeDualLayout.TopBottom => TaeDualLayout.BottomTop,
++            _ => TaeDualLayout.LeftRight,
++        };
++        _customRef = null;
++        _customTarget = null;
++        _showGuides = true;
++        return _layout;
++    }
++
++    public void SetShowGuides(bool show) => _showGuides = show;
++
++    public static string LayoutCode(TaeDualLayout layout) => layout switch
++    {
++        TaeDualLayout.LeftRight => "lr",
++        TaeDualLayout.RightLeft => "rl",
++        TaeDualLayout.TopBottom => "tb",
++        TaeDualLayout.BottomTop => "bt",
++        _ => "lr",
++    };
++
++    public static string LayoutLabel(TaeDualLayout layout) => layout switch
++    {
++        TaeDualLayout.LeftRight => "REF Left | TARGET Right",
++        TaeDualLayout.RightLeft => "TARGET Left | REF Right",
++        TaeDualLayout.TopBottom => "REF Top | TARGET Bottom",
++        TaeDualLayout.BottomTop => "TARGET Top | REF Bottom",
++        _ => "REF Left | TARGET Right",
++    };
++
++    public static TaeDualLayout ParseLayout(string? text, TaeDualLayout fallback) => text?.ToLowerInvariant() switch
++    {
++        "lr" or "left-right" => TaeDualLayout.LeftRight,
++        "rl" or "right-left" => TaeDualLayout.RightLeft,
++        "tb" or "top-bottom" => TaeDualLayout.TopBottom,
++        "bt" or "bottom-top" => TaeDualLayout.BottomTop,
++        _ => fallback,
++    };
++
++    public static TaeCaptureMode ParseMode(string? text, TaeCaptureMode fallback) => text?.ToLowerInvariant() switch
++    {
++        "sequential" or "seq" or "1" => TaeCaptureMode.Sequential,
++        "simultaneous" or "sim" or "both" or "dual" or "2" => TaeCaptureMode.Simultaneous,
++        _ => fallback,
++    };
++
++    private static (RegionSpec Reference, RegionSpec Target) ResolveRegions(
++        TaeCaptureMode mode,
++        TaeDualLayout layout,
++        RegionSpec? customRef,
++        RegionSpec? customTarget)
++    {
++        if (mode == TaeCaptureMode.Sequential)
++        {
++            return (customRef ?? CenterRegion, customTarget ?? CenterRegion);
++        }
++
++        // Regions sit symmetrically equidistant from (0.5, 0.5) so radial lens vignetting cancels out.
++        var (defRef, defTarget) = layout switch
++        {
++            TaeDualLayout.RightLeft => (new RegionSpec(0.75, 0.50, 0.26, 0.32, 1), new RegionSpec(0.25, 0.50, 0.26, 0.32, 1)),
++            TaeDualLayout.TopBottom => (new RegionSpec(0.50, 0.25, 0.32, 0.26, 1), new RegionSpec(0.50, 0.75, 0.32, 0.26, 1)),
++            TaeDualLayout.BottomTop => (new RegionSpec(0.50, 0.75, 0.32, 0.26, 1), new RegionSpec(0.50, 0.25, 0.32, 0.26, 1)),
++            _ => (new RegionSpec(0.25, 0.50, 0.26, 0.32, 1), new RegionSpec(0.75, 0.50, 0.26, 0.32, 1)),
++        };
++        return (customRef ?? defRef, customTarget ?? defTarget);
 +    }
 +
 +    private void OnModeChanged(object? sender, bool manual)
@@ -88,6 +663,8 @@ index 0000000..4e8d21a
 +        if (!manual)
 +        {
 +            _minEpoch = 0;
++            _storedReference = null;
++            _lastMatched = false;
 +        }
 +    }
 +
@@ -108,6 +685,117 @@ index 0000000..4e8d21a
 +        }
 +        catch (SocketException)
 +        {
++        }
++    }
++
++    /// <summary>On-phone Case 1 step 1: lock camera on the reference screen and store its white reading.</summary>
++    public async Task<string> LockAndCaptureReferenceAsync(CancellationToken cancellationToken)
++    {
++        await _gate.WaitAsync(cancellationToken);
++        try
++        {
++            _mode = TaeCaptureMode.Sequential;
++            _showGuides = true;
++            _lastMatched = false;
++            await LockUnderGateAsync(DefaultWhiteBalanceKelvin, null, null, TaeCaptureMode.Sequential, _layout, null, null, cancellationToken);
++            var sample = await SampleSingleFramesAsync(CenterRegion, DefaultMeasureFrames, WarmupFrames, _locked && _minEpoch > 0 ? _minEpoch : null, cancellationToken);
++            _storedReference = sample;
++            var clipNote = sample.Clipped > ClipThreshold ? " (WARNING: clipped!)" : string.Empty;
++            var summary = string.Create(
++                CultureInfo.InvariantCulture,
++                $"Case 1 — Reference locked ({(_camera.MeasuresRaw ? "RAW" : "YUV")}, exp={_exposureSeconds * 1000:0.0} ms, slope={AverageSlope():0.00})\n" +
++                $"REF RGB: {sample.R:0.0} / {sample.G:0.0} / {sample.B:0.0}{clipNote}\n" +
++                $"Now move the phone to the TARGET screen and tap Compare Target.");
++            StatusChanged?.Invoke(this, summary);
++            return summary;
++        }
++        finally
++        {
++            _gate.Release();
++        }
++    }
++
++    /// <summary>On-phone Case 1 step 2: measure target screen under the stored locked reference settings.</summary>
++    public async Task<string> CompareTargetSequentialAsync(CancellationToken cancellationToken)
++    {
++        await _gate.WaitAsync(cancellationToken);
++        try
++        {
++            if (!_locked || !_camera.IsOpen || _storedReference is not { } reference)
++            {
++                throw new InvalidOperationException("Lock & capture the reference screen first.");
++            }
++
++            var target = await SampleSingleFramesAsync(CenterRegion, 6, 1, _minEpoch > 0 ? _minEpoch : null, cancellationToken);
++            var diff = ComputeDiff(target, reference);
++            _lastMatched = diff.Size < 0.015;
++            var clipNote = target.Clipped > ClipThreshold ? "\nWARNING: target clipped — lock on the brighter screen." : string.Empty;
++            var summary = string.Create(
++                CultureInfo.InvariantCulture,
++                $"Case 1 (locked exp={_exposureSeconds * 1000:0.0} ms) — {diff.Describe()}\n" +
++                $"REF: {reference.R:0.0}/{reference.G:0.0}/{reference.B:0.0}   TARGET: {target.R:0.0}/{target.G:0.0}/{target.B:0.0}\n" +
++                $"{diff.OsdHint()}{clipNote}");
++            StatusChanged?.Invoke(this, summary);
++            return summary;
++        }
++        finally
++        {
++            _gate.Release();
++        }
++    }
++
++    /// <summary>On-phone Case 2: lock on BOTH regions simultaneously (if needed) and measure one paired burst.</summary>
++    public async Task<string> CompareBothSimultaneousAsync(bool forceRelock, CancellationToken cancellationToken)
++    {
++        await _gate.WaitAsync(cancellationToken);
++        try
++        {
++            _mode = TaeCaptureMode.Simultaneous;
++            _showGuides = true;
++            var (refRegion, targetRegion) = ResolveRegions(TaeCaptureMode.Simultaneous, _layout, _customRef, _customTarget);
++            if (forceRelock || !(_locked && _camera.IsOpen))
++            {
++                await LockUnderGateAsync(DefaultWhiteBalanceKelvin, null, null, TaeCaptureMode.Simultaneous, _layout, _customRef, _customTarget, cancellationToken);
++            }
++
++            var (reference, target) = await SampleBothFramesAsync(refRegion, targetRegion, 6, 1, _locked && _minEpoch > 0 ? _minEpoch : null, cancellationToken);
++            _storedReference = reference;
++            var diff = ComputeDiff(target, reference);
++            _lastMatched = diff.Size < 0.015;
++            var clipNote = Math.Max(reference.Clipped, target.Clipped) > ClipThreshold
++                ? "\nWARNING: sensor clipped — tap Re-lock."
++                : string.Empty;
++            var summary = string.Create(
++                CultureInfo.InvariantCulture,
++                $"Case 2 ({LayoutLabel(_layout)}, {(_camera.MeasuresRaw ? "RAW" : "YUV")}, exp={_exposureSeconds * 1000:0.0} ms)\n" +
++                $"{diff.Describe()}\n" +
++                $"REF: {reference.R:0.0}/{reference.G:0.0}/{reference.B:0.0}   TARGET: {target.R:0.0}/{target.G:0.0}/{target.B:0.0}\n" +
++                $"{diff.OsdHint()}{clipNote}");
++            StatusChanged?.Invoke(this, summary);
++            return summary;
++        }
++        finally
++        {
++            _gate.Release();
++        }
++    }
++
++    /// <summary>Unlock camera and restore automatic exposure/white balance.</summary>
++    public async Task UnlockAsync(CancellationToken cancellationToken)
++    {
++        await _gate.WaitAsync(cancellationToken);
++        try
++        {
++            await _camera.RestoreAsync(cancellationToken);
++            _locked = false;
++            _minEpoch = 0;
++            _storedReference = null;
++            _lastMatched = false;
++            StatusChanged?.Invoke(this, "Camera unlocked (automatic mode).");
++        }
++        finally
++        {
++            _gate.Release();
 +        }
 +    }
 +
@@ -135,6 +823,7 @@ index 0000000..4e8d21a
 +                        "/tae/info" => InfoJson(),
 +                        "/tae/lock" => await HandleLockAsync(query, cancellationToken),
 +                        "/tae/measure" => await HandleMeasureAsync(query, cancellationToken),
++                        "/tae/measure-both" => await HandleMeasureBothAsync(query, cancellationToken),
 +                        "/tae/unlock" => await HandleUnlockAsync(cancellationToken),
 +                        _ => "{\"error\":\"unknown path\"}",
 +                    };
@@ -162,13 +851,16 @@ index 0000000..4e8d21a
 +        var model = EscapeJson(((Android.OS.Build.Manufacturer ?? string.Empty) + " " + (Android.OS.Build.Model ?? string.Empty)).Trim());
 +        var locked = _locked && _camera.IsOpen;
 +        var slope = AverageSlope();
++        var modeName = _mode == TaeCaptureMode.Simultaneous ? "simultaneous" : "sequential";
 +        return string.Create(
 +            CultureInfo.InvariantCulture,
 +            $"{{\"kind\":\"android\",\"sensors\":[\"camera\"],\"model\":\"{model}\"," +
++            $"\"mode\":\"{modeName}\",\"layout\":\"{LayoutCode(_layout)}\"," +
++            $"\"modes\":[\"sequential\",\"simultaneous\"],\"layouts\":[\"lr\",\"rl\",\"tb\",\"bt\"]," +
 +            $"\"locked\":{BoolJson(locked)},\"raw\":{BoolJson(_camera.MeasuresRaw)}," +
 +            $"\"manualSensor\":{BoolJson(_camera.ManualSensor)}," +
 +            $"\"exposure\":{_exposureSeconds:0.000000},\"slope\":{slope:0.000000}," +
-+            $"\"endpoints\":[\"/tae/info\",\"/tae/lock\",\"/tae/measure\",\"/tae/unlock\"]}}");
++            $"\"endpoints\":[\"/tae/info\",\"/tae/lock\",\"/tae/measure\",\"/tae/measure-both\",\"/tae/unlock\"]}}");
 +    }
 +
 +    private async Task<string> HandleLockAsync(Dictionary<string, string> query, CancellationToken cancellationToken)
@@ -176,19 +868,45 @@ index 0000000..4e8d21a
 +        var kelvin = Math.Clamp(TryParseInt(query, "kelvin") ?? DefaultWhiteBalanceKelvin, 1000, 20000);
 +        var exposure = TryParseDouble(query, "exposure");
 +        var focus = TryParseDouble(query, "focus");
++        var mode = ParseMode(query.GetValueOrDefault("mode"), _mode);
++        var layout = ParseLayout(query.GetValueOrDefault("layout"), _layout);
++        var customRef = ParseOptionalRegion(query, "ref");
++        var customTarget = ParseOptionalRegion(query, "target");
 +
 +        await _gate.WaitAsync(cancellationToken);
 +        try
 +        {
-+            var sample = await LockUnderGateAsync(kelvin, exposure, focus, cancellationToken);
++            _mode = mode;
++            _layout = layout;
++            _customRef = customRef;
++            _customTarget = customTarget;
++            _showGuides = true;
++            var (refSample, targetSample) = await LockUnderGateAsync(kelvin, exposure, focus, mode, layout, customRef, customTarget, cancellationToken);
 +            var slope = AverageSlope();
++            var modeName = mode == TaeCaptureMode.Simultaneous ? "simultaneous" : "sequential";
++            if (mode == TaeCaptureMode.Simultaneous && targetSample is { } tgt)
++            {
++                var clipped = Math.Max(refSample.Clipped, tgt.Clipped);
++                StatusChanged?.Invoke(this, string.Create(CultureInfo.InvariantCulture,
++                    $"HTTP locked Case 2 ({LayoutCode(layout)}, exp={_exposureSeconds * 1000:0.0} ms, slope={slope:0.00})"));
++                return string.Create(
++                    CultureInfo.InvariantCulture,
++                    $"{{\"locked\":true,\"mode\":\"{modeName}\",\"layout\":\"{LayoutCode(layout)}\",\"raw\":{BoolJson(_camera.MeasuresRaw)}," +
++                    $"\"exposure\":{_exposureSeconds:0.000000}," +
++                    $"\"slope\":{slope:0.000000},\"slopeR\":{_slopeR:0.000000},\"slopeG\":{_slopeG:0.000000},\"slopeB\":{_slopeB:0.000000}," +
++                    $"\"R\":{refSample.R:0.000000},\"G\":{refSample.G:0.000000},\"B\":{refSample.B:0.000000}," +
++                    $"\"clipped\":{clipped:0.000000}}}");
++            }
++
++            StatusChanged?.Invoke(this, string.Create(CultureInfo.InvariantCulture,
++                $"HTTP locked Case 1 (exp={_exposureSeconds * 1000:0.0} ms, slope={slope:0.00})"));
 +            return string.Create(
 +                CultureInfo.InvariantCulture,
-+                $"{{\"locked\":true,\"raw\":{BoolJson(_camera.MeasuresRaw)}," +
++                $"{{\"locked\":true,\"mode\":\"{modeName}\",\"raw\":{BoolJson(_camera.MeasuresRaw)}," +
 +                $"\"exposure\":{_exposureSeconds:0.000000}," +
 +                $"\"slope\":{slope:0.000000},\"slopeR\":{_slopeR:0.000000},\"slopeG\":{_slopeG:0.000000},\"slopeB\":{_slopeB:0.000000}," +
-+                $"\"R\":{sample.R:0.000000},\"G\":{sample.G:0.000000},\"B\":{sample.B:0.000000}," +
-+                $"\"clipped\":{sample.Clipped:0.000000}}}");
++                $"\"R\":{refSample.R:0.000000},\"G\":{refSample.G:0.000000},\"B\":{refSample.B:0.000000}," +
++                $"\"clipped\":{refSample.Clipped:0.000000}}}");
 +        }
 +        finally
 +        {
@@ -198,18 +916,8 @@ index 0000000..4e8d21a
 +
 +    private async Task<string> HandleUnlockAsync(CancellationToken cancellationToken)
 +    {
-+        await _gate.WaitAsync(cancellationToken);
-+        try
-+        {
-+            await _camera.RestoreAsync(cancellationToken);
-+            _locked = false;
-+            _minEpoch = 0;
-+            return "{\"locked\":false}";
-+        }
-+        finally
-+        {
-+            _gate.Release();
-+        }
++        await UnlockAsync(cancellationToken);
++        return "{\"locked\":false}";
 +    }
 +
 +    private async Task<string> HandleMeasureAsync(Dictionary<string, string> query, CancellationToken cancellationToken)
@@ -220,11 +928,13 @@ index 0000000..4e8d21a
 +        await _gate.WaitAsync(cancellationToken);
 +        try
 +        {
++            _mode = TaeCaptureMode.Sequential;
++            _showGuides = true;
 +            if (!(_locked && _camera.IsOpen))
 +            {
 +                if (autoLock && _camera.ManualSensor)
 +                {
-+                    await LockUnderGateAsync(DefaultWhiteBalanceKelvin, null, null, cancellationToken);
++                    await LockUnderGateAsync(DefaultWhiteBalanceKelvin, null, null, TaeCaptureMode.Sequential, _layout, null, null, cancellationToken);
 +                }
 +                else
 +                {
@@ -233,7 +943,7 @@ index 0000000..4e8d21a
 +                }
 +            }
 +
-+            var sample = await SampleFramesAsync(frames, WarmupFrames, _locked && _minEpoch > 0 ? _minEpoch : null, cancellationToken);
++            var sample = await SampleSingleFramesAsync(CenterRegion, frames, WarmupFrames, _locked && _minEpoch > 0 ? _minEpoch : null, cancellationToken);
 +            if (sample.Exposure is > 0)
 +            {
 +                _exposureSeconds = sample.Exposure.Value;
@@ -257,7 +967,85 @@ index 0000000..4e8d21a
 +        }
 +    }
 +
-+    private async Task<Sample> LockUnderGateAsync(int kelvin, double? requestedExposure, double? focus, CancellationToken cancellationToken)
++    private async Task<string> HandleMeasureBothAsync(Dictionary<string, string> query, CancellationToken cancellationToken)
++    {
++        var frames = Math.Clamp(TryParseInt(query, "frames") ?? DefaultMeasureFrames, 1, 30);
++        var autoLock = (TryParseInt(query, "autolock") ?? 1) != 0;
++        var layout = ParseLayout(query.GetValueOrDefault("layout"), _layout);
++        var customRef = ParseOptionalRegion(query, "ref");
++        var customTarget = ParseOptionalRegion(query, "target");
++
++        await _gate.WaitAsync(cancellationToken);
++        try
++        {
++            _mode = TaeCaptureMode.Simultaneous;
++            _layout = layout;
++            _customRef = customRef;
++            _customTarget = customTarget;
++            _showGuides = true;
++
++            var (refRegion, targetRegion) = ResolveRegions(TaeCaptureMode.Simultaneous, layout, customRef, customTarget);
++            if (!(_locked && _camera.IsOpen))
++            {
++                if (autoLock && _camera.ManualSensor)
++                {
++                    await LockUnderGateAsync(DefaultWhiteBalanceKelvin, null, null, TaeCaptureMode.Simultaneous, layout, customRef, customTarget, cancellationToken);
++                }
++                else
++                {
++                    await _camera.OpenAsync();
++                    _slopeR = _slopeG = _slopeB = _camera.MeasuresRaw ? 1.0 : TypicalYuvSlope;
++                }
++            }
++
++            var (reference, target) = await SampleBothFramesAsync(refRegion, targetRegion, frames, WarmupFrames, _locked && _minEpoch > 0 ? _minEpoch : null, cancellationToken);
++            if (target.Exposure is > 0)
++            {
++                _exposureSeconds = target.Exposure.Value;
++            }
++
++            _storedReference = reference;
++            var raw = _camera.MeasuresRaw;
++            var (rx, ry, rz) = RgbToRelativeXyz(reference.R, reference.G, reference.B, raw);
++            var (tx, ty, tz) = RgbToRelativeXyz(target.R, target.G, target.B, raw);
++            var diff = ComputeDiff(target, reference);
++            _lastMatched = diff.Size < 0.015;
++            var slope = AverageSlope();
++            var locked = _locked && _camera.IsOpen;
++            var tintJson = diff.Tint is { } t ? $"\"{EscapeJson(t)}\"" : "null";
++            StatusChanged?.Invoke(this, string.Create(CultureInfo.InvariantCulture,
++                $"HTTP Case 2 ({LayoutCode(layout)}): {diff.Describe()}"));
++
++            return string.Create(
++                CultureInfo.InvariantCulture,
++                $"{{\"mode\":\"simultaneous\",\"layout\":\"{LayoutCode(layout)}\"," +
++                $"\"locked\":{BoolJson(locked)},\"raw\":{BoolJson(raw)}," +
++                $"\"slope\":{slope:0.000000},\"slopeR\":{_slopeR:0.000000},\"slopeG\":{_slopeG:0.000000},\"slopeB\":{_slopeB:0.000000}," +
++                $"\"exposure\":{_exposureSeconds:0.000000},\"frames\":{target.Frames}," +
++                $"\"X\":{tx:0.000000},\"Y\":{ty:0.000000},\"Z\":{tz:0.000000}," +
++                $"\"R\":{target.R:0.000000},\"G\":{target.G:0.000000},\"B\":{target.B:0.000000}," +
++                $"\"refX\":{rx:0.000000},\"refY\":{ry:0.000000},\"refZ\":{rz:0.000000}," +
++                $"\"refR\":{reference.R:0.000000},\"refG\":{reference.G:0.000000},\"refB\":{reference.B:0.000000}," +
++                $"\"refClipped\":{reference.Clipped:0.000000},\"clipped\":{target.Clipped:0.000000}," +
++                $"\"diffRed\":{diff.Red:0.000000},\"diffBlue\":{diff.Blue:0.000000},\"diffSize\":{diff.Size:0.000000},\"tint\":{tintJson}," +
++                $"\"reference\":{{\"X\":{rx:0.000000},\"Y\":{ry:0.000000},\"Z\":{rz:0.000000},\"R\":{reference.R:0.000000},\"G\":{reference.G:0.000000},\"B\":{reference.B:0.000000},\"clipped\":{reference.Clipped:0.000000}}}," +
++                $"\"target\":{{\"X\":{tx:0.000000},\"Y\":{ty:0.000000},\"Z\":{tz:0.000000},\"R\":{target.R:0.000000},\"G\":{target.G:0.000000},\"B\":{target.B:0.000000},\"clipped\":{target.Clipped:0.000000}}}}}");
++        }
++        finally
++        {
++            _gate.Release();
++        }
++    }
++
++    private async Task<(Sample Primary, Sample? Secondary)> LockUnderGateAsync(
++        int kelvin,
++        double? requestedExposure,
++        double? focus,
++        TaeCaptureMode mode,
++        TaeDualLayout layout,
++        RegionSpec? customRef,
++        RegionSpec? customTarget,
++        CancellationToken cancellationToken)
 +    {
 +        var wasOpen = _camera.IsOpen;
 +        await _camera.OpenAsync();
@@ -285,24 +1073,45 @@ index 0000000..4e8d21a
 +            minEpoch = outcome.Epoch;
 +        }
 +
-+        var sample = await SampleFramesAsync(frames: 4, skip: WarmupFrames, minEpoch, cancellationToken);
++        var (refRegion, targetRegion) = ResolveRegions(mode, layout, customRef, customTarget);
++        async Task<(Sample Primary, Sample? Secondary)> ProbeAsync(int? epoch)
++        {
++            if (mode == TaeCaptureMode.Simultaneous)
++            {
++                var (r, t) = await SampleBothFramesAsync(refRegion, targetRegion, frames: 4, skip: WarmupFrames, epoch, cancellationToken);
++                return (r, t);
++            }
++
++            return (await SampleSingleFramesAsync(refRegion, frames: 4, skip: WarmupFrames, epoch, cancellationToken), null);
++        }
++
++        var (primary, secondary) = await ProbeAsync(minEpoch);
 +        var minExp = _camera.MinExposureNs / 1e9;
 +        var maxExp = _camera.MaxExposureNs / 1e9;
-+        var currentExp = sample.Exposure is > 0 ? sample.Exposure.Value : (_exposureSeconds > 0 ? _exposureSeconds : 1.0 / 60.0);
++        var currentExp = primary.Exposure is > 0 ? primary.Exposure.Value : (_exposureSeconds > 0 ? _exposureSeconds : 1.0 / 60.0);
 +        var roughSlope = _camera.MeasuresRaw ? 1.0 : TypicalYuvSlope;
++
++        static double PeakOf(Sample a, Sample? b)
++        {
++            var pa = Math.Max(a.R, Math.Max(a.G, a.B));
++            return b is { } sb ? Math.Max(pa, Math.Max(sb.R, Math.Max(sb.G, sb.B))) : pa;
++        }
++
++        static double ClippedOf(Sample a, Sample? b) => b is { } sb ? Math.Max(a.Clipped, sb.Clipped) : a.Clipped;
 +
 +        if (requestedExposure is not > 0)
 +        {
 +            for (var attempt = 0; attempt < 3; attempt++)
 +            {
-+                var peak = Math.Max(sample.R, Math.Max(sample.G, sample.B));
-+                var needsChange = sample.Clipped > ClipThreshold || peak > MaxGoodPeak || peak < MinGoodPeak;
++                var peak = PeakOf(primary, secondary);
++                var clipped = ClippedOf(primary, secondary);
++                var needsChange = clipped > ClipThreshold || peak > MaxGoodPeak || peak < MinGoodPeak;
 +                if (!needsChange)
 +                {
 +                    break;
 +                }
 +
-+                var nextExp = sample.Clipped > ClipThreshold
++                var nextExp = clipped > ClipThreshold
 +                    ? currentExp * 0.5
 +                    : currentExp * Math.Pow(TargetPeak / Math.Max(peak, 1.0), 1.0 / roughSlope);
 +                nextExp = Math.Clamp(nextExp, minExp, maxExp);
@@ -314,10 +1123,10 @@ index 0000000..4e8d21a
 +                var outcome = await _camera.SetExposureAsync(nextExp, cancellationToken);
 +                _minEpoch = outcome.Epoch;
 +                currentExp = outcome.Actual ?? outcome.Nominal;
-+                sample = await SampleFramesAsync(frames: 4, skip: WarmupFrames, outcome.Epoch, cancellationToken);
-+                if (sample.Exposure is > 0)
++                (primary, secondary) = await ProbeAsync(outcome.Epoch);
++                if (primary.Exposure is > 0)
 +                {
-+                    currentExp = sample.Exposure.Value;
++                    currentExp = primary.Exposure.Value;
 +                }
 +            }
 +        }
@@ -330,14 +1139,18 @@ index 0000000..4e8d21a
 +        else
 +        {
 +            _slopeR = _slopeG = _slopeB = TypicalYuvSlope;
-+            var peak = Math.Max(sample.R, Math.Max(sample.G, sample.B));
++            var brightRegion = secondary is { } sb && Math.Max(sb.R, Math.Max(sb.G, sb.B)) > Math.Max(primary.R, Math.Max(primary.G, primary.B))
++                ? targetRegion
++                : refRegion;
++            var brightSample = ReferenceEquals(brightRegion, targetRegion) && secondary is { } sb2 ? sb2 : primary;
++            var peak = Math.Max(brightSample.R, Math.Max(brightSample.G, brightSample.B));
 +            var halfExp = currentExp * 0.5;
-+            if (sample.Clipped <= ClipThreshold && peak > 20.0 && halfExp >= minExp)
++            if (brightSample.Clipped <= ClipThreshold && peak > 20.0 && halfExp >= minExp)
 +            {
 +                try
 +                {
 +                    var halfOutcome = await _camera.SetExposureAsync(halfExp, cancellationToken);
-+                    var shorter = await SampleFramesAsync(frames: 4, skip: WarmupFrames, halfOutcome.Epoch, cancellationToken);
++                    var shorter = await SampleSingleFramesAsync(brightRegion, frames: 4, skip: WarmupFrames, halfOutcome.Epoch, cancellationToken);
 +                    var actualHalf = shorter.Exposure ?? halfOutcome.Actual ?? halfOutcome.Nominal;
 +                    var restoreOutcome = await _camera.SetExposureAsync(currentExp, cancellationToken);
 +                    _minEpoch = restoreOutcome.Epoch;
@@ -345,14 +1158,13 @@ index 0000000..4e8d21a
 +                    var ratio = actualHalf > 0 ? currentExp / actualHalf : 2.0;
 +                    if (ratio > 1.1)
 +                    {
-+                        _slopeR = ComputeSlope(sample.R, shorter.R, ratio);
-+                        _slopeG = ComputeSlope(sample.G, shorter.G, ratio);
-+                        _slopeB = ComputeSlope(sample.B, shorter.B, ratio);
++                        _slopeR = ComputeSlope(brightSample.R, shorter.R, ratio);
++                        _slopeG = ComputeSlope(brightSample.G, shorter.G, ratio);
++                        _slopeB = ComputeSlope(brightSample.B, shorter.B, ratio);
 +                    }
 +                }
 +                catch (Exception exception) when (exception is not OperationCanceledException)
 +                {
-+                    // Keep TypicalYuvSlope if half-exposure measurement failed.
 +                    try
 +                    {
 +                        var restoreOutcome = await _camera.SetExposureAsync(currentExp, cancellationToken);
@@ -365,10 +1177,10 @@ index 0000000..4e8d21a
 +            }
 +        }
 +
-+        return sample;
++        return (primary, secondary);
 +    }
 +
-+    private async Task<Sample> SampleFramesAsync(int frames, int skip, int? minEpoch, CancellationToken cancellationToken)
++    private async Task<Sample> SampleSingleFramesAsync(RegionSpec region, int frames, int skip, int? minEpoch, CancellationToken cancellationToken)
 +    {
 +        var done = new TaskCompletionSource<Sample>(TaskCreationOptions.RunContinuationsAsynchronously);
 +        var skipped = 0;
@@ -377,7 +1189,7 @@ index 0000000..4e8d21a
 +        double? lastExposure = null;
 +
 +        using var subscription = _camera.StartStream(
-+            new RegionSpec(0.5, 0.5, 0.5, 0.5, 1),
++            region,
 +            frame =>
 +            {
 +                if (minEpoch is { } target && frame.Epoch < target)
@@ -415,6 +1227,128 @@ index 0000000..4e8d21a
 +        return await done.Task.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
 +    }
 +
++    /// <summary>Captures Reference and Target regions from the EXACT same camera frames simultaneously.</summary>
++    private async Task<(Sample Reference, Sample Target)> SampleBothFramesAsync(
++        RegionSpec refRegion,
++        RegionSpec targetRegion,
++        int frames,
++        int skip,
++        int? minEpoch,
++        CancellationToken cancellationToken)
++    {
++        var done = new TaskCompletionSource<(Sample, Sample)>(TaskCreationOptions.RunContinuationsAsynchronously);
++        var pairLock = new object();
++        FrameMessage? pendingRef = null;
++        FrameMessage? pendingTarget = null;
++        var skipped = 0;
++        var count = 0;
++        double refR = 0, refG = 0, refB = 0, refClip = 0;
++        double tgtR = 0, tgtG = 0, tgtB = 0, tgtClip = 0;
++        double? lastExposure = null;
++
++        void TryPair()
++        {
++            if (pendingRef is not { } rf || pendingTarget is not { } tf)
++            {
++                return;
++            }
++
++            if (Math.Abs(rf.Time - tf.Time) > 1e-5 || rf.Epoch != tf.Epoch)
++            {
++                if (rf.Time < tf.Time)
++                {
++                    pendingRef = null;
++                }
++                else
++                {
++                    pendingTarget = null;
++                }
++
++                return;
++            }
++
++            pendingRef = null;
++            pendingTarget = null;
++            if (minEpoch is { } target && rf.Epoch < target)
++            {
++                return;
++            }
++
++            if (skipped < skip)
++            {
++                skipped++;
++                return;
++            }
++
++            if (count >= frames)
++            {
++                return;
++            }
++
++            refR += rf.Red.Mean;
++            refG += rf.Green.Mean;
++            refB += rf.Blue.Mean;
++            refClip = Math.Max(refClip, Math.Max(rf.Red.Clipped, Math.Max(rf.Green.Clipped, rf.Blue.Clipped)));
++
++            tgtR += tf.Red.Mean;
++            tgtG += tf.Green.Mean;
++            tgtB += tf.Blue.Mean;
++            tgtClip = Math.Max(tgtClip, Math.Max(tf.Red.Clipped, Math.Max(tf.Green.Clipped, tf.Blue.Clipped)));
++
++            if (rf.Exposure is > 0)
++            {
++                lastExposure = rf.Exposure;
++            }
++
++            count++;
++            if (count >= frames)
++            {
++                done.TrySetResult((
++                    new Sample(refR / count, refG / count, refB / count, refClip, lastExposure, count),
++                    new Sample(tgtR / count, tgtG / count, tgtB / count, tgtClip, lastExposure, count)));
++            }
++        }
++
++        using var refSub = _camera.StartStream(refRegion, frame =>
++        {
++            lock (pairLock)
++            {
++                pendingRef = frame;
++                TryPair();
++            }
++        });
++        using var targetSub = _camera.StartStream(targetRegion, frame =>
++        {
++            lock (pairLock)
++            {
++                pendingTarget = frame;
++                TryPair();
++            }
++        });
++
++        return await done.Task.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
++    }
++
++    private TaeWhiteDiff ComputeDiff(Sample target, Sample reference)
++    {
++        var lightR = (Math.Log(Math.Max(target.R, 1e-3)) - Math.Log(Math.Max(reference.R, 1e-3))) / _slopeR;
++        var lightG = (Math.Log(Math.Max(target.G, 1e-3)) - Math.Log(Math.Max(reference.G, 1e-3))) / _slopeG;
++        var lightB = (Math.Log(Math.Max(target.B, 1e-3)) - Math.Log(Math.Max(reference.B, 1e-3))) / _slopeB;
++        var red = Math.Exp(lightR - lightG);
++        var blue = Math.Exp(lightB - lightG);
++        var logRed = Math.Log(red);
++        var logBlue = Math.Log(blue);
++        var size = Math.Max(Math.Abs(logRed), Math.Abs(logBlue));
++        var green = -(logRed + logBlue) / 2.0;
++        var warm = (logRed - logBlue) / 2.0;
++        string? tint = Math.Max(Math.Abs(green), Math.Abs(warm)) < 0.01
++            ? null
++            : Math.Abs(green) >= Math.Abs(warm)
++                ? (green > 0 ? "greener" : "pinker")
++                : (warm > 0 ? "warmer" : "bluer");
++        return new TaeWhiteDiff(red, blue, size, tint);
++    }
++
 +    private static (double X, double Y, double Z) RgbToRelativeXyz(double r255, double g255, double b255, bool isLinearRaw)
 +    {
 +        static double SrgbToLinear(double v)
@@ -438,6 +1372,42 @@ index 0000000..4e8d21a
 +            : TypicalYuvSlope;
 +
 +    private double AverageSlope() => (_slopeR + _slopeG + _slopeB) / 3.0;
++
++    private static RegionSpec? ParseOptionalRegion(Dictionary<string, string> query, string key)
++    {
++        if (!query.TryGetValue(key, out var text) || string.IsNullOrWhiteSpace(text))
++        {
++            return null;
++        }
++
++        return TryParseRegion(text) ?? throw new ArgumentException($"invalid {key} region; expected cx,cy,w,h within 0..1");
++    }
++
++    private static RegionSpec? TryParseRegion(string? text)
++    {
++        if (string.IsNullOrWhiteSpace(text))
++        {
++            return null;
++        }
++
++        var parts = text.Split(',', StringSplitOptions.RemoveEmptyEntries);
++        if (parts.Length != 4
++            || !double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var cx)
++            || !double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var cy)
++            || !double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var w)
++            || !double.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out var h))
++        {
++            return null;
++        }
++
++        if (!double.IsFinite(cx) || !double.IsFinite(cy) || !double.IsFinite(w) || !double.IsFinite(h)
++            || w <= 0.02 || h <= 0.02 || cx - (w / 2) < 0 || cx + (w / 2) > 1 || cy - (h / 2) < 0 || cy + (h / 2) > 1)
++        {
++            return null;
++        }
++
++        return new RegionSpec(cx, cy, w, h, 1);
++    }
 +
 +    private static (string Route, Dictionary<string, string> Query) SplitPath(string rawPath)
 +    {

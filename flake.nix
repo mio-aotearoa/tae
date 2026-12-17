@@ -104,17 +104,8 @@
             ];
           });
 
-          # DisplayCAL (Python 3 branch, 3.9.19) plus its ArgyllCMS measurement engine.
-          displaycalTae = pkgs.symlinkJoin {
-            name = "displaycal-tae";
-            paths = [
-              pkgs.displaycal
-              argyllcms
-            ];
-            meta = pkgs.displaycal.meta // {
-              description = "DisplayCAL with ArgyllCMS for tae";
-            };
-          };
+          # DisplayCAL (Python 3 branch, 3.9.19) overridden to use our patched ArgyllCMS 3.5.0.
+          displaycalTae = pkgs.displaycal.override { inherit argyllcms; };
 
           # d65 is a Swift package. The SwiftPM package in nixpkgs does not ship swift-build,
           # so swift and swiftpm are both on PATH. It builds on Linux and macOS.
@@ -187,9 +178,24 @@
               displaycal-eecolor-to-madvr-converter displaycal-profile-info \
               displaycal-scripting-client displaycal-synthprofile \
               displaycal-vrml-to-x3d-converter displaycal-vrml-to-x3d-converter-console; do
-              ln -s ${pkgs.displaycal}/bin/$tool $out/bin/$tool
+              ln -s ${displaycalTae}/bin/$tool $out/bin/$tool
             done
           '';
+
+          # tae-screen: solid calibration patch displayer (Tkinter desktop windows + LAN browser server).
+          tae-screen = pkgs.writeShellApplication {
+            name = "tae-screen";
+            runtimeInputs = [ (pkgs.python3.withPackages (ps: [ ps.tkinter ])) ];
+            text = ''
+              exec python3 ${./tools/tae-screen.py} "$@"
+            '';
+            meta = {
+              description = "Display solid white/gray/RGB calibration patches on one or two screens";
+              license = lib.licenses.mit;
+              mainProgram = "tae-screen";
+              platforms = lib.platforms.linux ++ lib.platforms.darwin;
+            };
+          };
 
           # tae-cli: the command line tools on the ArgyllCMS base.
           tae-cli = pkgs.symlinkJoin {
@@ -198,25 +204,27 @@
               argyllcms
               displaycalCli
               softcal-cli
+              tae-screen
             ]
             ++ lib.optional (d65Cli ? d65) d65Cli.d65;
             meta = {
-              description = "tae CLI toolset: ArgyllCMS base plus DisplayCAL CLI, d65 and SoftCal CLI";
+              description = "tae CLI toolset: ArgyllCMS base plus DisplayCAL CLI, d65, SoftCal CLI and tae-screen";
               license = lib.licenses.mit;
               inherit version;
               platforms = lib.platforms.linux ++ lib.platforms.darwin;
             };
           };
 
-          # tae-gui: the graphical tools (DisplayCAL and OpenVPCal).
+          # tae-gui: the graphical tools (DisplayCAL, OpenVPCal and tae-screen).
           tae-gui = pkgs.symlinkJoin {
             name = "tae-gui-${version}";
             paths = [
-              pkgs.displaycal
+              displaycalTae
               openvpcal-cli
+              tae-screen
             ];
             meta = {
-              description = "tae GUI toolset: DisplayCAL and OpenVPCal";
+              description = "tae GUI toolset: DisplayCAL, OpenVPCal and tae-screen";
               license = lib.licenses.mit;
               inherit version;
               platforms = lib.platforms.linux ++ lib.platforms.darwin;
@@ -227,6 +235,7 @@
           inherit
             tae-cli
             tae-gui
+            tae-screen
             softcal-cli
             argyllcms
             openvpcal-cli
@@ -259,13 +268,15 @@
                 ${argyllcms}/bin/tae-iphone --help
                 ${argyllcms}/bin/tae-android --help
 
-                # End-to-end mock Android probe test: lock -> reference -> target -> unlock.
+                # End-to-end mock Android probe test:
+                #   Case 1 (sequential): lock -> reference -> target -> unlock
+                #   Case 2 (simultaneous): lock(mode=simultaneous) -> measure-both -> unlock
                 python3 - <<'PY' &
                 import json
                 from http.server import BaseHTTPRequestHandler, HTTPServer
                 from urllib.parse import urlparse, parse_qs
 
-                state = {"locked": False, "measure_calls": 0}
+                state = {"locked": False, "measure_calls": 0, "both_calls": 0}
                 class Handler(BaseHTTPRequestHandler):
                     def log_message(self, *args): pass
                     def do_GET(self):
@@ -275,7 +286,7 @@
                             body = {"kind": "android", "sensors": ["camera"], "model": "MockPhone", "locked": state["locked"], "raw": True}
                         elif u.path == "/tae/lock":
                             state["locked"] = True
-                            body = {"locked": True, "raw": True, "exposure": 0.016, "slope": 1.0, "slopeR": 1.0, "slopeG": 1.0, "slopeB": 1.0, "R": 160.0, "G": 160.0, "B": 160.0, "clipped": 0.0}
+                            body = {"locked": True, "mode": q.get("mode", ["sequential"])[0], "layout": q.get("layout", ["lr"])[0], "raw": True, "exposure": 0.016, "slope": 1.0, "slopeR": 1.0, "slopeG": 1.0, "slopeB": 1.0, "R": 160.0, "G": 160.0, "B": 160.0, "clipped": 0.0}
                         elif u.path == "/tae/measure":
                             state["measure_calls"] += 1
                             if not state["locked"] and q.get("autolock", ["1"])[0] != "0":
@@ -285,6 +296,22 @@
                             else:
                                 r, g, b = 150.0, 160.0, 175.0
                             body = {"X": 59.0, "Y": 62.7, "Z": 68.0, "R": r, "G": g, "B": b, "locked": state["locked"], "raw": True, "slope": 1.0, "slopeR": 1.0, "slopeG": 1.0, "slopeB": 1.0, "exposure": 0.016, "clipped": 0.0, "frames": 8}
+                        elif u.path == "/tae/measure-both":
+                            state["both_calls"] += 1
+                            if not state["locked"] and q.get("autolock", ["1"])[0] != "0":
+                                state["locked"] = True
+                            body = {
+                                "mode": "simultaneous", "layout": q.get("layout", ["lr"])[0],
+                                "locked": state["locked"], "raw": True,
+                                "slope": 1.0, "slopeR": 1.0, "slopeG": 1.0, "slopeB": 1.0,
+                                "exposure": 0.016, "frames": 8,
+                                "X": 59.0, "Y": 62.7, "Z": 68.0,
+                                "R": 150.0, "G": 160.0, "B": 175.0,
+                                "refX": 60.0, "refY": 62.7, "refZ": 68.0,
+                                "refR": 160.0, "refG": 160.0, "refB": 160.0,
+                                "refClipped": 0.0, "clipped": 0.0,
+                                "diffRed": 0.9375, "diffBlue": 1.09375, "diffSize": 0.0896, "tint": "bluer",
+                            }
                         elif u.path == "/tae/unlock":
                             state["locked"] = False
                             body = {"locked": False}
@@ -299,9 +326,10 @@
                 srv = HTTPServer(("127.0.0.1", 0), Handler)
                 with open("mock.port", "w") as f:
                     f.write(str(srv.server_port))
-                for _ in range(12):
+                for _ in range(20):
                     srv.handle_request()
                 assert state["locked"] is False, f"expected camera unlocked at end, got {state}"
+                assert state["both_calls"] == 2, f"expected 2 measure-both calls, got {state}"
                 PY
                 SERVER_PID=$!
                 trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
@@ -311,21 +339,42 @@
                 done
                 PORT=$(cat mock.port)
 
+                # Case 1 (tae-android)
                 ${argyllcms}/bin/tae-android --host 127.0.0.1 --port "$PORT" --lock --out ref.ti3
                 grep -q "CTI3" ref.ti3
                 ${argyllcms}/bin/tae-android --host 127.0.0.1 --port "$PORT" --out target.ti3
                 grep -q "CTI3" target.ti3
                 ${argyllcms}/bin/tae-android --host 127.0.0.1 --port "$PORT" --unlock
 
+                # Case 1 (softcal-cli match-white)
                 ${self.packages.${system}.softcal-cli}/bin/softcal-cli match-white \
-                  --host 127.0.0.1 --port "$PORT" --current 100 100 100 --once --no-prompt > match.out
-                cat match.out
-                grep -q "recommended=" match.out
-                grep -qv "recommended=100 / 100 / 100" match.out
+                  --host 127.0.0.1 --port "$PORT" --current 100 100 100 --once --no-prompt > match1.out
+                cat match1.out
+                grep -q "recommended=" match1.out
+                grep -qv "recommended=100 / 100 / 100" match1.out
+
+                # Case 2 (tae-android --both)
+                ${argyllcms}/bin/tae-android --host 127.0.0.1 --port "$PORT" --lock --both --layout lr \
+                  --out-ref both-ref.ti3 --out both-target.ti3 --unlock
+                grep -q "CTI3" both-ref.ti3
+                grep -q "CTI3" both-target.ti3
+
+                # Case 2 (softcal-cli match-white --both)
+                ${self.packages.${system}.softcal-cli}/bin/softcal-cli match-white \
+                  --host 127.0.0.1 --port "$PORT" --both --layout lr --current 100 100 100 --once --no-prompt > match2.out
+                cat match2.out
+                grep -q "same frame" match2.out
+                grep -q "recommended=" match2.out
+                grep -qv "recommended=100 / 100 / 100" match2.out
 
                 wait $SERVER_PID
                 touch $out
               '';
+          tae-screen-selftest = pkgs.runCommand "tae-screen-selftest" { } ''
+            ${self.packages.${system}.tae-screen}/bin/tae-screen --help
+            ${self.packages.${system}.tae-screen}/bin/tae-screen --selftest
+            touch $out
+          '';
           softcal-cli-selftest = pkgs.runCommand "softcal-cli-selftest" { } ''
             ${self.packages.${system}.softcal-cli}/bin/softcal-cli selftest
             touch $out
@@ -357,6 +406,10 @@
           softcal-cli = {
             type = "app";
             program = "${self.packages.${system}.softcal-cli}/bin/softcal-cli";
+          };
+          tae-screen = {
+            type = "app";
+            program = "${self.packages.${system}.tae-screen}/bin/tae-screen";
           };
           openvpcal = {
             type = "app";

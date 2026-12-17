@@ -28,7 +28,7 @@ new file mode 100644
 index 0000000..1111111
 --- /dev/null
 +++ b/spectro/taemeasure.c
-@@ -0,0 +1,619 @@
+@@ -0,0 +1,732 @@
 +/*
 + * tae measure tools for ArgyllCMS.
 + *
@@ -41,9 +41,10 @@ index 0000000..1111111
 + *   GET /tae/measure?r=<0-255>&g=<0-255>&b=<0-255>
 + *     {"X":<cd/m2 or relative>, "Y":..., "Z":..., "R":..., "G":..., "B":..., ...}
 + *
-+ * The Android app also supports camera locking so reference and target screens
-+ * are measured with identical exposure, white balance, ISO and focus:
-+ *   GET /tae/lock[?kelvin=6500&exposure=<sec>]
++ * The Android app also supports camera locking and simultaneous dual-screen capture
++ * (Case 1: lock on reference then measure target; Case 2: measure both in one frame):
++ *   GET /tae/lock[?kelvin=6500&exposure=<sec>&mode=sequential|simultaneous&layout=lr|rl|tb|bt]
++ *   GET /tae/measure-both[?frames=8&autolock=1&layout=lr|rl|tb|bt&ref=cx,cy,w,h&target=cx,cy,w,h]
 + *   GET /tae/unlock
 + *
 + * The tool writes an Argyll .ti3 file (CGATS) with the patch colours and XYZ values.
@@ -97,14 +98,20 @@ index 0000000..1111111
 +    if (strstr(prog, "android")) {
 +        fprintf(stderr,
 +            "usage: %s --host <address> [--port <n>] [--patches \"r,g,b;r,g,b;...\"] [--out <file.ti3>] [--timeout <sec>]\n"
-+            "       [--lock | --lock-only] [--unlock] [--kelvin <K>] [--exposure <sec>] [--frames <n>] [--no-autolock]\n"
++            "       [--lock | --lock-only] [--unlock] [--both] [--layout lr|rl|tb|bt] [--out-ref <ref.ti3>]\n"
++            "       [--ref cx,cy,w,h] [--target cx,cy,w,h] [--kelvin <K>] [--exposure <sec>] [--frames <n>] [--no-autolock]\n"
 +            "  Reads display measurements from the phone app and writes an Argyll .ti3 file.\n"
 +            "  Default patch: 255,255,255 (white).\n"
 +            "  Default port: 8766.\n"
-+            "  Android camera lock options:\n"
++            "  Android camera options:\n"
 +            "    --lock           Lock exposure, white balance and focus before measuring.\n"
 +            "    --lock-only      Lock the camera and exit without measuring.\n"
 +            "    --unlock         Restore automatic camera settings (alone, or after measuring).\n"
++            "    --both           Case 2: measure reference and target simultaneously in one frame.\n"
++            "    --layout <l>     Dual layout for --both: lr (default), rl, tb, bt.\n"
++            "    --out-ref <f>    Write reference .ti3 file when using --both.\n"
++            "    --ref <box>      Custom reference ROI cx,cy,w,h (0..1) for --both.\n"
++            "    --target <box>   Custom target ROI cx,cy,w,h (0..1) for --both.\n"
 +            "    --kelvin <K>     White-balance preset in Kelvin for --lock (default 6500).\n"
 +            "    --exposure <s>   Explicit exposure time in seconds for --lock.\n"
 +            "    --frames <n>     Frames to average per measurement (1..30, default 8).\n"
@@ -350,23 +357,78 @@ index 0000000..1111111
 +    return count;
 +}
 +
++static int valid_roi(const char *text) {
++    double cx, cy, w, h;
++    int consumed = 0;
++    if (sscanf(text, "%lf,%lf,%lf,%lf%n", &cx, &cy, &w, &h, &consumed) != 4) return 0;
++    if (text[consumed] != '\0') return 0;
++    if (strpbrk(text, " \t\r\n&?") != NULL) return 0;
++    if (w <= 0.02 || h <= 0.02) return 0;
++    if (cx - (w / 2.0) < 0.0 || cx + (w / 2.0) > 1.0) return 0;
++    if (cy - (h / 2.0) < 0.0 || cy + (h / 2.0) > 1.0) return 0;
++    return 1;
++}
++
++static int write_ti3(const char *path, const tae_patch *patches, int np) {
++    FILE *fp;
++    time_t now;
++    char stamp[64];
++    int i;
++    if (path) {
++        fp = fopen(path, "w");
++        if (!fp) {
++            fprintf(stderr, "%s: cannot write %s: %s\n", prog, path, strerror(errno));
++            return 1;
++        }
++    } else {
++        fp = stdout;
++    }
++    now = time(NULL);
++    fprintf(fp, "CTI3\n\n");
++    fprintf(fp, "DESCRIPTOR \"%s display measurement\"\n", prog);
++    fprintf(fp, "ORIGINATOR \"%s\"\n", prog);
++    strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", localtime(&now));
++    fprintf(fp, "CREATED \"%s\"\n", stamp);
++    fprintf(fp, "DEVICE_CLASS \"DISPLAY\"\n");
++    fprintf(fp, "COLOR_REP \"RGB_XYZ\"\n\n");
++    fprintf(fp, "BEGIN_DATA_FORMAT\n");
++    fprintf(fp, "SAMPLE_ID RGB_R RGB_G RGB_B XYZ_X XYZ_Y XYZ_Z\n");
++    fprintf(fp, "END_DATA_FORMAT\n\n");
++    fprintf(fp, "BEGIN_DATA\n");
++    for (i = 0; i < np; i++) {
++        fprintf(fp, "%d %d %d %d %.6f %.6f %.6f\n", i + 1,
++                patches[i].r, patches[i].g, patches[i].b,
++                patches[i].X, patches[i].Y, patches[i].Z);
++    }
++    fprintf(fp, "END_DATA\n");
++    if (path) fclose(fp);
++    return 0;
++}
++
 +int main(int argc, char **argv) {
 +    const char *kind = "android";
 +    const char *base;
 +    const char *host = NULL;
 +    const char *port_str = NULL;
 +    const char *out = NULL;
++    const char *out_ref = NULL;
++    const char *layout = "lr";
++    const char *ref_roi = NULL;
++    const char *target_roi = NULL;
 +    const char *patches_text = "255,255,255";
 +    int patches_given = 0;
 +    int timeout = 15;
 +    int do_lock = 0;
 +    int lock_only = 0;
 +    int do_unlock = 0;
++    int do_both = 0;
++    int layout_given = 0;
 +    int no_autolock = 0;
 +    int kelvin = 6500;
 +    double exposure = 0.0;
 +    int frames = 0;
 +    tae_patch patches[TAE_MAX_PATCHES];
++    tae_patch ref_patches[TAE_MAX_PATCHES];
 +    int np, i;
 +    char info_path[] = "/tae/info";
 +    char *info;
@@ -374,8 +436,6 @@ index 0000000..1111111
 +    int kelvin_given = 0;
 +    int exposure_given = 0;
 +    int rc = 0;
-+    FILE *fp;
-+    time_t now;
 +
 +    base = argv[0];
 +    {
@@ -400,6 +460,11 @@ index 0000000..1111111
 +        else if (!strcmp(argv[i], "--lock")) do_lock = 1;
 +        else if (!strcmp(argv[i], "--lock-only")) { do_lock = 1; lock_only = 1; }
 +        else if (!strcmp(argv[i], "--unlock")) do_unlock = 1;
++        else if (!strcmp(argv[i], "--both")) do_both = 1;
++        else if (!strcmp(argv[i], "--layout") && i + 1 < argc) { layout = argv[++i]; layout_given = 1; }
++        else if (!strcmp(argv[i], "--out-ref") && i + 1 < argc) out_ref = argv[++i];
++        else if (!strcmp(argv[i], "--ref") && i + 1 < argc) ref_roi = argv[++i];
++        else if (!strcmp(argv[i], "--target") && i + 1 < argc) target_roi = argv[++i];
 +        else if (!strcmp(argv[i], "--no-autolock")) no_autolock = 1;
 +        else if (!strcmp(argv[i], "--kelvin") && i + 1 < argc) { kelvin = atoi(argv[++i]); kelvin_given = 1; }
 +        else if (!strcmp(argv[i], "--exposure") && i + 1 < argc) { exposure = atof(argv[++i]); exposure_given = 1; }
@@ -412,12 +477,28 @@ index 0000000..1111111
 +        fprintf(stderr, "%s: --timeout must be greater than 0\n", prog);
 +        return 2;
 +    }
-+    if (strcmp(kind, "iphone") == 0 && (do_lock || do_unlock || no_autolock || kelvin_given || exposure_given || frames != 0)) {
-+        fprintf(stderr, "%s: camera lock/frame options apply only to the Android camera probe\n", prog);
++    if (strcmp(kind, "iphone") == 0 && (do_lock || do_unlock || do_both || layout_given || out_ref || ref_roi || target_roi || no_autolock || kelvin_given || exposure_given || frames != 0)) {
++        fprintf(stderr, "%s: camera lock/dual-screen options apply only to the Android camera probe\n", prog);
 +        return 2;
 +    }
 +    if (lock_only && do_unlock) {
 +        fprintf(stderr, "%s: --lock-only cannot be combined with --unlock\n", prog);
++        return 2;
++    }
++    if (strcmp(layout, "lr") != 0 && strcmp(layout, "rl") != 0 && strcmp(layout, "tb") != 0 && strcmp(layout, "bt") != 0) {
++        fprintf(stderr, "%s: --layout must be lr, rl, tb or bt\n", prog);
++        return 2;
++    }
++    if ((out_ref || ref_roi || target_roi || layout_given) && !do_both) {
++        fprintf(stderr, "%s: --layout/--out-ref/--ref/--target require --both\n", prog);
++        return 2;
++    }
++    if (ref_roi && !valid_roi(ref_roi)) {
++        fprintf(stderr, "%s: --ref must be cx,cy,w,h within 0..1 (no spaces)\n", prog);
++        return 2;
++    }
++    if (target_roi && !valid_roi(target_roi)) {
++        fprintf(stderr, "%s: --target must be cx,cy,w,h within 0..1 (no spaces)\n", prog);
 +        return 2;
 +    }
 +    if (kelvin <= 0) {
@@ -433,7 +514,7 @@ index 0000000..1111111
 +        return 2;
 +    }
 +
-+    standalone_unlock = do_unlock && !do_lock && !patches_given && !out;
++    standalone_unlock = do_unlock && !do_lock && !do_both && !patches_given && !out && !out_ref;
 +    np = 0;
 +    if (!standalone_unlock && !lock_only) {
 +        np = parse_patches(patches_text, patches, TAE_MAX_PATCHES);
@@ -478,12 +559,18 @@ index 0000000..1111111
 +    }
 +
 +    if (do_lock) {
-+        char path[256];
++        char path[512];
 +        char *reply;
-+        if (exposure > 0.0) {
-+            snprintf(path, sizeof(path), "/tae/lock?kelvin=%d&exposure=%.6f", kelvin, exposure);
-+        } else {
-+            snprintf(path, sizeof(path), "/tae/lock?kelvin=%d", kelvin);
++        int n = snprintf(path, sizeof(path), "/tae/lock?kelvin=%d&mode=%s&layout=%s",
++                         kelvin, do_both ? "simultaneous" : "sequential", layout);
++        if (exposure > 0.0 && n > 0 && (size_t)n < sizeof(path)) {
++            n += snprintf(path + n, sizeof(path) - (size_t)n, "&exposure=%.6f", exposure);
++        }
++        if (ref_roi && n > 0 && (size_t)n < sizeof(path)) {
++            n += snprintf(path + n, sizeof(path) - (size_t)n, "&ref=%s", ref_roi);
++        }
++        if (target_roi && n > 0 && (size_t)n < sizeof(path)) {
++            snprintf(path + n, sizeof(path) - (size_t)n, "&target=%s", target_roi);
 +        }
 +        reply = http_get(host, port_str, path, timeout);
 +        if (!reply) {
@@ -516,11 +603,23 @@ index 0000000..1111111
 +    }
 +
 +    for (i = 0; i < np; i++) {
-+        char path[256];
++        char path[512];
 +        char *reply;
 +        int ok = 0;
-+        int n = snprintf(path, sizeof(path), "/tae/measure?r=%d&g=%d&b=%d",
++        int n;
++        if (do_both) {
++            n = snprintf(path, sizeof(path), "/tae/measure-both?r=%d&g=%d&b=%d&layout=%s",
++                         patches[i].r, patches[i].g, patches[i].b, layout);
++            if (ref_roi && n > 0 && (size_t)n < sizeof(path)) {
++                n += snprintf(path + n, sizeof(path) - (size_t)n, "&ref=%s", ref_roi);
++            }
++            if (target_roi && n > 0 && (size_t)n < sizeof(path)) {
++                n += snprintf(path + n, sizeof(path) - (size_t)n, "&target=%s", target_roi);
++            }
++        } else {
++            n = snprintf(path, sizeof(path), "/tae/measure?r=%d&g=%d&b=%d",
 +                         patches[i].r, patches[i].g, patches[i].b);
++        }
 +        if (frames > 0 && n > 0 && (size_t)n < sizeof(path)) {
 +            n += snprintf(path + n, sizeof(path) - (size_t)n, "&frames=%d", frames);
 +        }
@@ -563,6 +662,19 @@ index 0000000..1111111
 +            rc = 1;
 +            break;
 +        }
++        if (do_both) {
++            int ok_rx = 0, ok_ry = 0, ok_rz = 0;
++            ref_patches[i] = patches[i];
++            ref_patches[i].X = json_number(reply, "refX", &ok_rx);
++            ref_patches[i].Y = json_number(reply, "refY", &ok_ry);
++            ref_patches[i].Z = json_number(reply, "refZ", &ok_rz);
++            if (!ok_rx || !ok_ry || !ok_rz) {
++                fprintf(stderr, "%s: no refX/refY/refZ in /tae/measure-both reply: %s\n", prog, reply);
++                free(reply);
++                rc = 1;
++                break;
++            }
++        }
 +        {
 +            int ok_r = 0, ok_g = 0, ok_b = 0, ok_s = 0, ok_e = 0, ok_c = 0, ok_l = 0, ok_raw = 0;
 +            double cam_r = json_number(reply, "R", &ok_r);
@@ -575,12 +687,35 @@ index 0000000..1111111
 +                int is_locked = json_bool(reply, "locked", &ok_l);
 +                int is_raw = json_bool(reply, "raw", &ok_raw);
 +                if (!ok_s) slp = 0.45;
-+                fprintf(stderr, "%s: patch %d (%d,%d,%d): camera RGB=(%.3f, %.3f, %.3f) slope=%.3f locked=%s raw=%s exp=%.6fs\n",
-+                        prog, i + 1, patches[i].r, patches[i].g, patches[i].b,
-+                        cam_r, cam_g, cam_b, slp,
-+                        ok_l && is_locked ? "yes" : "no",
-+                        ok_raw && is_raw ? "yes" : "no",
-+                        ok_e ? exp_s : 0.0);
++                if (do_both) {
++                    int ok_rr = 0, ok_rg = 0, ok_rb = 0, ok_rc = 0, ok_dr = 0, ok_db = 0;
++                    double ref_r = json_number(reply, "refR", &ok_rr);
++                    double ref_g = json_number(reply, "refG", &ok_rg);
++                    double ref_b = json_number(reply, "refB", &ok_rb);
++                    double ref_clip = json_number(reply, "refClipped", &ok_rc);
++                    double diff_r = json_number(reply, "diffRed", &ok_dr);
++                    double diff_b = json_number(reply, "diffBlue", &ok_db);
++                    fprintf(stderr, "%s: patch %d (%d,%d,%d) [%s]: REF=(%.3f, %.3f, %.3f) TARGET=(%.3f, %.3f, %.3f) diff=(R=%.4f, B=%.4f) slope=%.3f locked=%s raw=%s exp=%.6fs\n",
++                            prog, i + 1, patches[i].r, patches[i].g, patches[i].b, layout,
++                            ok_rr ? ref_r : 0.0, ok_rg ? ref_g : 0.0, ok_rb ? ref_b : 0.0,
++                            cam_r, cam_g, cam_b,
++                            ok_dr ? diff_r : 1.0, ok_db ? diff_b : 1.0,
++                            slp,
++                            ok_l && is_locked ? "yes" : "no",
++                            ok_raw && is_raw ? "yes" : "no",
++                            ok_e ? exp_s : 0.0);
++                    if (ok_rc && ref_clip > 0.001) {
++                        fprintf(stderr, "%s: warning: patch %d reference clipped (%.1f%%); re-lock or set a shorter --exposure\n",
++                                prog, i + 1, ref_clip * 100.0);
++                    }
++                } else {
++                    fprintf(stderr, "%s: patch %d (%d,%d,%d): camera RGB=(%.3f, %.3f, %.3f) slope=%.3f locked=%s raw=%s exp=%.6fs\n",
++                            prog, i + 1, patches[i].r, patches[i].g, patches[i].b,
++                            cam_r, cam_g, cam_b, slp,
++                            ok_l && is_locked ? "yes" : "no",
++                            ok_raw && is_raw ? "yes" : "no",
++                            ok_e ? exp_s : 0.0);
++                }
 +                if (ok_c && clip > 0.001) {
 +                    fprintf(stderr, "%s: warning: patch %d clipped (%.1f%%); re-lock on the brighter screen or set a shorter --exposure\n",
 +                            prog, i + 1, clip * 100.0);
@@ -611,38 +746,16 @@ index 0000000..1111111
 +        return rc;
 +    }
 +
-+    if (out) {
-+        fp = fopen(out, "w");
-+        if (!fp) {
-+            fprintf(stderr, "%s: cannot write %s: %s\n", prog, out, strerror(errno));
++    if (do_both && out_ref) {
++        if (write_ti3(out_ref, ref_patches, np) != 0) {
 +            return 1;
 +        }
-+    } else {
-+        fp = stdout;
++        fprintf(stderr, "%s: %d reference patch%s written to %s\n", prog, np, np == 1 ? "" : "es", out_ref);
 +    }
 +
-+    now = time(NULL);
-+    fprintf(fp, "CTI3\n\n");
-+    fprintf(fp, "DESCRIPTOR \"%s display measurement\"\n", prog);
-+    fprintf(fp, "ORIGINATOR \"%s\"\n", prog);
-+    {
-+        char stamp[64];
-+        strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", localtime(&now));
-+        fprintf(fp, "CREATED \"%s\"\n", stamp);
++    if (write_ti3(out, patches, np) != 0) {
++        return 1;
 +    }
-+    fprintf(fp, "DEVICE_CLASS \"DISPLAY\"\n");
-+    fprintf(fp, "COLOR_REP \"RGB_XYZ\"\n\n");
-+    fprintf(fp, "BEGIN_DATA_FORMAT\n");
-+    fprintf(fp, "SAMPLE_ID RGB_R RGB_G RGB_B XYZ_X XYZ_Y XYZ_Z\n");
-+    fprintf(fp, "END_DATA_FORMAT\n\n");
-+    fprintf(fp, "BEGIN_DATA\n");
-+    for (i = 0; i < np; i++) {
-+        fprintf(fp, "%d %d %d %d %.6f %.6f %.6f\n", i + 1,
-+                patches[i].r, patches[i].g, patches[i].b,
-+                patches[i].X, patches[i].Y, patches[i].Z);
-+    }
-+    fprintf(fp, "END_DATA\n");
-+    if (out) fclose(fp);
 +
 +    fprintf(stderr, "%s: %d patch%s measured, %s\n", prog, np, np == 1 ? "" : "es",
 +            out ? out : "written to stdout");

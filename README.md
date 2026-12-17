@@ -5,8 +5,8 @@ other tools are built from pinned sources and patched into the profiles as separ
 commands. There is no `tae` command.
 
 - `tae-cli`: command line tools (`dispcal`, `dispread`, `colprof`, `tae-iphone`,
-  `tae-android`, `d65`, `softcal-cli`, DisplayCAL CLI helpers).
-- `tae-gui`: graphical tools (`displaycal`, `openvpcal`).
+  `tae-android`, `tae-screen`, `d65`, `softcal-cli`, DisplayCAL CLI helpers).
+- `tae-gui`: graphical tools (`displaycal`, `openvpcal`, `tae-screen`).
 
 | Command(s) | Tool | Language | Upstream |
 | --- | --- | --- | --- |
@@ -14,6 +14,7 @@ commands. There is no `tae` command.
 | `displaycal` | **DisplayCAL** on top of ArgyllCMS | Python | `displaycal.net` |
 | `tae-iphone` | New Argyll measure tool: generic modern iPhone (ambient-light sensor) | C / Swift | patched ArgyllCMS + `Tinnci/d65` D65Probe |
 | `tae-android` | New Argyll measure tool: generic modern Android (camera only) | C / C# | patched ArgyllCMS + `alexandrewillame/soft-color-calibrator` SoftCal.Phone |
+| `tae-screen` | Solid calibration patch displayer (desktop windows & LAN web server) | Python | `tae` (`tools/tae-screen.py`) |
 | `d65` | White-point gains measured with a phone | Swift | `Tinnci/d65` |
 | `softcal-cli` | Soft Color Calibrator CLI (colour error, white match, gains) | C# / .NET 10 | `alexandrewillame/soft-color-calibrator` |
 | `openvpcal` | OpenVPCal LED wall / in-camera VFX calibration | Python | `Netflix/OpenVPCal` |
@@ -30,11 +31,13 @@ applied at build time.
   Argyll `.ti3` file. Default phone port is 8765 for `tae-iphone` and 8766 for
   `tae-android`; use `--port` to override it.
 - `patches/softcal-android-tae.patch` adds `src/SoftCal.Phone/TaeMeasure.cs` (HTTP server
-  on port 8766, camera only) to SoftCal Camera. It supports `/tae/info`, `/tae/lock`,
-  `/tae/measure` and `/tae/unlock`, locking exposure, white balance, ISO and focus via
-  `PhoneCamera.PrepareAsync` and returning averaged camera RGB, tone-curve slope and
-  relative XYZ so a reference screen and a target screen are measured under identical
-  camera settings.
+  on port 8766, camera only) and on-phone controls/overlays to SoftCal Camera. It supports
+  `/tae/info`, `/tae/lock`, `/tae/measure`, `/tae/measure-both` and `/tae/unlock`, covering
+  both **Case 1** (lock on reference screen first, then measure target screen) and **Case 2**
+  (view reference and target screens simultaneously in the same camera frame with symmetric
+  `REF` / `TARGET` ROIs in `lr`, `rl`, `tb` or `bt` layouts). It locks exposure, white
+  balance, ISO and focus via `PhoneCamera.PrepareAsync` and returns averaged camera RGB,
+  tone-curve slope and relative XYZ.
 - `patches/d65-ios-tae.patch` adds `Apps/D65Probe/TaeMeasureServer.swift` (HTTP server on
   port 8765, ambient-light sensor) to D65Probe. It is disabled in the simulator build,
   which has no ambient-light sensor.
@@ -45,9 +48,8 @@ applied at build time.
   - `softcal-cli error <x> <y> [--target-x <x>] [--target-y <y>]`
   - `softcal-cli white-diff <measured r g b> <reference r g b> [--slope <s>]`
   - `softcal-cli next-gains --current <r> <g> <b> --diff <red> <blue> [--cap <n>] [--gamma <g>]`
-  - `softcal-cli match-white --host <phone-ip> [--current <r> <g> <b>]` (locks the Android
-    camera on a reference screen, then guides target-screen RGB gain matching and unlocks
-    the camera when done)
+  - `softcal-cli match-white --host <phone-ip> [--both --layout lr] [--current <r> <g> <b>]`
+    (Case 1 sequential or Case 2 `--both` simultaneous reference-to-target RGB gain matching)
 
 ## Build and run (Nix)
 
@@ -56,18 +58,22 @@ nix build .#tae-cli        # CLI tools
 nix build .#tae-gui        # GUI tools
 ls result/bin              # no "tae" binary
 ./result/bin/dispcal -?    # from tae-cli
+./result/bin/tae-screen --dual                # open REFERENCE + TARGET white patch windows
+./result/bin/tae-screen --serve               # or serve fullscreen patches over LAN for any device
 ./result/bin/tae-iphone --host <phone-ip> --patches "255,255,255" --out white.ti3
 ./result/bin/tae-android --host <phone-ip> --lock --out ref.ti3
 ./result/bin/tae-android --host <phone-ip> --out target.ti3
 ./result/bin/tae-android --host <phone-ip> --unlock
+./result/bin/tae-android --host <phone-ip> --lock --both --layout lr --out-ref ref.ti3 --out target.ti3 --unlock
 ./result/bin/softcal-cli match-white --host <phone-ip> --current 100 100 100
+./result/bin/softcal-cli match-white --host <phone-ip> --both --layout lr --current 100 100 100
 ./result/bin/d65 selftest
 ./result/bin/softcal-cli selftest
 ./result/bin/displaycal --help   # from tae-gui
 ```
 
-Individual outputs: `tae-cli`, `tae-gui`, `argyllcms`, `displaycal`, `softcal-cli`,
-`d65`, `openvpcal-cli`.
+Individual outputs: `tae-cli`, `tae-gui`, `tae-screen`, `argyllcms`, `displaycal`,
+`softcal-cli`, `d65`, `openvpcal-cli`.
 
 Run the Nix-managed smoke tests with `nix flake check`.
 

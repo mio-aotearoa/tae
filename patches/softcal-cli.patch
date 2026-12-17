@@ -15,7 +15,7 @@ new file mode 100644
 index 0000000..8f2c1b9
 --- /dev/null
 +++ b/src/SoftCal.Cli/Program.cs
-@@ -0,0 +1,566 @@
+@@ -0,0 +1,687 @@
 +using System.Globalization;
 +using System.Net.Http;
 +using System.Text.Json;
@@ -84,9 +84,10 @@ index 0000000..8f2c1b9
 +              softcal-cli error <x> <y> [--target-x <x>] [--target-y <y>]
 +              softcal-cli white-diff <measured r g b> <reference r g b> [--slope <s>]
 +              softcal-cli next-gains --current <r> <g> <b> --diff <red> <blue> [--cap <n>] [--gamma <g>]
-+              softcal-cli match-white --host <phone-ip> [--port <n>] [--current <r> <g> <b>]
-+                          [--cap <n>] [--gamma <g>] [--kelvin <K>] [--exposure <sec>]
-+                          [--frames <n>] [--timeout <sec>] [--once] [--no-prompt]
++              softcal-cli match-white --host <phone-ip> [--port <n>] [--mode sequential|simultaneous | --both]
++                          [--layout lr|rl|tb|bt] [--ref cx,cy,w,h] [--target cx,cy,w,h]
++                          [--current <r> <g> <b>] [--cap <n>] [--gamma <g>] [--kelvin <K>]
++                          [--exposure <sec>] [--frames <n>] [--timeout <sec>] [--once] [--no-prompt]
 +            """);
 +    }
 +
@@ -248,6 +249,10 @@ index 0000000..8f2c1b9
 +    {
 +        string? host = null;
 +        var port = 8766;
++        var simultaneous = false;
++        var layout = "lr";
++        string? refRoi = null;
++        string? targetRoi = null;
 +        var current = new RgbGains(100, 100, 100);
 +        var cap = 100;
 +        var gamma = 2.2;
@@ -267,6 +272,32 @@ index 0000000..8f2c1b9
 +                    break;
 +                case "--port":
 +                    port = (int)Parse(args[++i]);
++                    break;
++                case "--mode":
++                    var modeArg = args[++i].ToLowerInvariant();
++                    simultaneous = modeArg switch
++                    {
++                        "sequential" or "seq" or "1" => false,
++                        "simultaneous" or "sim" or "both" or "dual" or "2" => true,
++                        _ => throw new ArgumentException($"--mode must be sequential or simultaneous (got {modeArg})"),
++                    };
++                    break;
++                case "--both":
++                    simultaneous = true;
++                    break;
++                case "--layout":
++                    layout = args[++i].ToLowerInvariant();
++                    if (layout is not ("lr" or "rl" or "tb" or "bt"))
++                    {
++                        throw new ArgumentException($"--layout must be lr, rl, tb or bt (got {layout})");
++                    }
++
++                    break;
++                case "--ref":
++                    refRoi = args[++i];
++                    break;
++                case "--target":
++                    targetRoi = args[++i];
 +                    break;
 +                case "--current":
 +                    if (i + 3 >= args.Length)
@@ -365,43 +396,67 @@ index 0000000..8f2c1b9
 +            }
 +        }
 +
-+        if (!noPrompt && !WaitForEnter("Place the phone camera on the REFERENCE screen (showing white) and press Enter (or 'q' to quit): "))
++        if (!noPrompt)
 +        {
-+            return 0;
++            var prompt = simultaneous
++                ? $"Aim the phone camera so BOTH screens sit inside the REF & TARGET boxes (layout {layout}) and press Enter (or 'q' to quit): "
++                : "Place the phone camera on the REFERENCE screen (showing white) and press Enter (or 'q' to quit): ";
++            if (!WaitForEnter(prompt))
++            {
++                return 0;
++            }
 +        }
 +
-+        var lockQuery = exposure is > 0
-+            ? string.Create(CultureInfo.InvariantCulture, $"tae/lock?kelvin={kelvin}&exposure={exposure.Value:0.000000}")
-+            : string.Create(CultureInfo.InvariantCulture, $"tae/lock?kelvin={kelvin}");
++        var modeName = simultaneous ? "simultaneous" : "sequential";
++        var lockQuery = string.Create(CultureInfo.InvariantCulture, $"tae/lock?kelvin={kelvin}&mode={modeName}&layout={layout}");
++        if (exposure is > 0)
++        {
++            lockQuery += string.Create(CultureInfo.InvariantCulture, $"&exposure={exposure.Value:0.000000}");
++        }
++
++        if (refRoi is not null)
++        {
++            lockQuery += "&ref=" + Uri.EscapeDataString(refRoi);
++        }
++
++        if (targetRoi is not null)
++        {
++            lockQuery += "&target=" + Uri.EscapeDataString(targetRoi);
++        }
++
 +        using (var lockDoc = await GetJsonAsync(http, lockQuery))
 +        {
 +            var raw = ReadBool(lockDoc.RootElement, "raw");
 +            var exp = ReadDouble(lockDoc.RootElement, "exposure", 0);
 +            var slp = ReadDouble(lockDoc.RootElement, "slope", WhiteSample.TypicalSlope);
 +            Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
-+                $"camera locked (raw={(raw ? "yes" : "no")}, exposure={exp:0.000000}s, slope={slp:0.000})"));
++                $"camera locked ({modeName}, raw={(raw ? "yes" : "no")}, exposure={exp:0.000000}s, slope={slp:0.000})"));
 +        }
 +
 +        try
 +        {
-+            var refReading = await MeasurePhoneAsync(http, frames, autoLock: false);
-+            if (!refReading.Locked)
++            PhoneReading? fixedRef = null;
++            if (!simultaneous)
 +            {
-+                throw new InvalidOperationException("camera did not remain locked during reference measurement");
-+            }
++                fixedRef = await MeasurePhoneAsync(http, frames, autoLock: false);
++                if (!fixedRef.Locked)
++                {
++                    throw new InvalidOperationException("camera did not remain locked during reference measurement");
++                }
 +
-+            if (refReading.Clipped > 0.001)
-+            {
-+                Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
-+                    $"warning: reference reading clipped ({refReading.Clipped * 100:0.0}%); re-run with a shorter --exposure"));
-+            }
++                if (fixedRef.Clipped > 0.001)
++                {
++                    Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
++                        $"warning: reference reading clipped ({fixedRef.Clipped * 100:0.0}%); re-run with a shorter --exposure"));
++                }
 +
-+            Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
-+                $"reference R={refReading.Sample.Encoded.X:0.000} G={refReading.Sample.Encoded.Y:0.000} B={refReading.Sample.Encoded.Z:0.000} slope={refReading.Slope:0.000}"));
++                Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
++                    $"reference R={fixedRef.Sample.Encoded.X:0.000} G={fixedRef.Sample.Encoded.Y:0.000} B={fixedRef.Sample.Encoded.Z:0.000} slope={fixedRef.Slope:0.000}"));
 +
-+            if (!noPrompt && !WaitForEnter("Move the phone camera to the TARGET screen (showing white) and press Enter (or 'q' to quit): "))
-+            {
-+                return 0;
++                if (!noPrompt && !WaitForEnter("Move the phone camera to the TARGET screen (showing white) and press Enter (or 'q' to quit): "))
++                {
++                    return 0;
++                }
 +            }
 +
 +            var jacobian = WhiteJacobian.Initial(gamma);
@@ -410,10 +465,33 @@ index 0000000..8f2c1b9
 +
 +            while (true)
 +            {
-+                var targetReading = await MeasurePhoneAsync(http, frames, autoLock: false);
-+                if (!targetReading.Locked)
++                PhoneReading refReading;
++                PhoneReading targetReading;
++                if (simultaneous)
 +                {
-+                    throw new InvalidOperationException("camera lock was lost while moving to the target screen; please re-run match-white");
++                    (refReading, targetReading) = await MeasurePhoneBothAsync(http, frames, layout, refRoi, targetRoi, autoLock: false);
++                    if (!targetReading.Locked)
++                    {
++                        throw new InvalidOperationException("camera lock was lost during simultaneous measurement; please re-run match-white");
++                    }
++
++                    if (refReading.Clipped > 0.001)
++                    {
++                        Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
++                            $"warning: reference reading clipped ({refReading.Clipped * 100:0.0}%); re-run with a shorter --exposure"));
++                    }
++
++                    Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
++                        $"reference R={refReading.Sample.Encoded.X:0.000} G={refReading.Sample.Encoded.Y:0.000} B={refReading.Sample.Encoded.Z:0.000} slope={refReading.Slope:0.000} (same frame, {layout})"));
++                }
++                else
++                {
++                    refReading = fixedRef!;
++                    targetReading = await MeasurePhoneAsync(http, frames, autoLock: false);
++                    if (!targetReading.Locked)
++                    {
++                        throw new InvalidOperationException("camera lock was lost while moving to the target screen; please re-run match-white");
++                    }
 +                }
 +
 +                if (targetReading.Clipped > 0.001)
@@ -554,6 +632,49 @@ index 0000000..8f2c1b9
 +            new Vec3(slopeR, slopeG, slopeB),
 +            exposure > 0 ? exposure : 0.016);
 +        return new PhoneReading(sample, slope, clipped, locked);
++    }
++
++    private static async Task<(PhoneReading Reference, PhoneReading Target)> MeasurePhoneBothAsync(
++        HttpClient http,
++        int frames,
++        string layout,
++        string? refRoi,
++        string? targetRoi,
++        bool autoLock)
++    {
++        var path = string.Create(CultureInfo.InvariantCulture,
++            $"tae/measure-both?r=255&g=255&b=255&frames={Math.Clamp(frames, 1, 30)}&layout={layout}&autolock={(autoLock ? 1 : 0)}");
++        if (refRoi is not null)
++        {
++            path += "&ref=" + Uri.EscapeDataString(refRoi);
++        }
++
++        if (targetRoi is not null)
++        {
++            path += "&target=" + Uri.EscapeDataString(targetRoi);
++        }
++
++        using var doc = await GetJsonAsync(http, path);
++        var root = doc.RootElement;
++        if (!root.TryGetProperty("refR", out var rr) || !root.TryGetProperty("refG", out var rg) || !root.TryGetProperty("refB", out var rb)
++            || !root.TryGetProperty("R", out var tr) || !root.TryGetProperty("G", out var tg) || !root.TryGetProperty("B", out var tb))
++        {
++            throw new InvalidOperationException("phone probe did not return simultaneous reference/target R/G/B values; update SoftCalCamera.apk");
++        }
++
++        var slope = ReadDouble(root, "slope", WhiteSample.TypicalSlope);
++        var slopeR = ReadDouble(root, "slopeR", slope);
++        var slopeG = ReadDouble(root, "slopeG", slope);
++        var slopeB = ReadDouble(root, "slopeB", slope);
++        var slopes = new Vec3(slopeR, slopeG, slopeB);
++        var exposure = ReadDouble(root, "exposure", 0.016);
++        var expSafe = exposure > 0 ? exposure : 0.016;
++        var locked = ReadBool(root, "locked");
++        var refClipped = ReadDouble(root, "refClipped", 0.0);
++        var tgtClipped = ReadDouble(root, "clipped", 0.0);
++        var refSample = new WhiteSample(new Vec3(rr.GetDouble(), rg.GetDouble(), rb.GetDouble()), slopes, expSafe);
++        var tgtSample = new WhiteSample(new Vec3(tr.GetDouble(), tg.GetDouble(), tb.GetDouble()), slopes, expSafe);
++        return (new PhoneReading(refSample, slope, refClipped, locked), new PhoneReading(tgtSample, slope, tgtClipped, locked));
 +    }
 +
 +    private static async Task<JsonDocument> GetJsonAsync(HttpClient http, string path)
